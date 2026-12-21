@@ -31,7 +31,7 @@ def session_dir():
 
 
 def save_session(page):
-    if not page.url.startswith(ORIGIN + "/osgweb/"):
+    if not page.url.startswith(ORIGIN + "/osgweb/") or urlsplit(page.url).path == urlsplit(LOGIN_URL).path:
         raise FetchStopped("当前页面非国网业务页面，未保存会话")
     state = page.context.storage_state()
     state["origins"] = [o for o in state["origins"] if o["origin"] == ORIGIN]

@@ -6,11 +6,16 @@
 
 from __future__ import annotations
 
+import re
+from datetime import date
 from typing import Any, Optional
 
 
 SELECTED_VUE_DATA_SCRIPT = """
-(() => {
+previous => {
+// Keep only weak references in this page, never persist browser objects.
+const capture = previous === 'capture';
+const before = capture ? new WeakSet() : previous;
 const clone = (value) => {
   try { return JSON.parse(JSON.stringify(value)); } catch (e) { return null; }
 };
@@ -40,18 +45,40 @@ const wantedKeys = [
   'selectYear',
   'listData'
 ];
-return Array.from(document.querySelectorAll('*'))
+const result = Array.from(document.querySelectorAll('*'))
   .map((el, index) => {
     const vm = el.__vue__;
     if (!vm) return null;
     const data = {};
+    let stale = false;
     wantedKeys.forEach((key) => {
-      if (Object.prototype.hasOwnProperty.call(vm, key)) {
-        data[key] = clone(vm[key]);
+      if (!Object.prototype.hasOwnProperty.call(vm, key)) return;
+      const value = vm[key];
+      if (before && value) {
+        // Compare response objects, not consumption numbers. Two different
+        // accounts may have identical readings, including zero.
+        let rows = [];
+        if (key === 'powerData' || key === 'tableData_t') {
+          rows = [value.dataInfo, ...(value.mothEleList || [])];
+        } else if (['sevenEleList','new_sevenEleList','tableData','mothData','billList'].includes(key)
+                   && Array.isArray(value)) {
+          rows = value;
+        }
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          if (capture) before.add(row);
+          else if (before.has(row)) {
+            // Old secondary tables must not supply details for the new account.
+            if (key === 'powerData' || key === 'sevenEleList') stale = true;
+            return;
+          }
+        }
       }
+      if (!capture) data[key] = clone(value);
     });
-    if (!Object.keys(data).length) return null;
+    if (!stale && !Object.keys(data).length) return null;
     return {
+      stale,
       index,
       tag: el.tagName,
       id: el.id || '',
@@ -61,13 +88,19 @@ return Array.from(document.querySelectorAll('*'))
     };
   })
   .filter(Boolean);
-})()
+return capture ? before : result;
+}
 """
 
 
-def selected_vue_data(page) -> list[dict[str, Any]]:
+def capture_usage(page):
+    """Keep the previous account's response references until the switch completes."""
+    return page.evaluate_handle(SELECTED_VUE_DATA_SCRIPT, "capture")
+
+
+def selected_vue_data(page, previous=None) -> list[dict[str, Any]]:
     """执行JS脚本，从当前页面提取Vue状态数据。"""
-    return page.evaluate(SELECTED_VUE_DATA_SCRIPT) or []
+    return page.evaluate(SELECTED_VUE_DATA_SCRIPT, previous) or []
 
 
 def normalize_user_info(components: list[dict[str, Any]]) -> dict[str, Any]:
@@ -92,22 +125,104 @@ def normalize_balance(components: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _daily_rows(components):
+    """Use one parent list. Join a detail table only if all valid days agree."""
+    def tables(key):
+        for values in _data_values(components, key):
+            if isinstance(values, list):
+                rows = [r for r in values if isinstance(r, dict) and r.get("day") and "dayElePq" in r]
+                if rows:
+                    yield rows
+
+    def totals(rows):
+        return {day: _safe_float(row["dayElePq"]) for day, row in rows.items()
+                if _safe_float(row["dayElePq"]) is not None}
+
+    end = _iso_day(_first_data_value(components, "end"))
+    reference = date.fromisoformat(end) if end else date.today()
+    by_day = {}
+    dates = {}
+    for key in ("sevenEleList", "tableData", "new_sevenEleList"):
+        for table in tables(key):
+            candidate = {}
+            for row in table:
+                day = _iso_day(row["day"])
+                if not day:
+                    label = str(row["day"]).strip().replace("/", "-")
+                    if not re.fullmatch(r"\d{2}-\d{2}", label):
+                        continue
+                    day = dates.get(label)
+                    if not by_day:
+                        year = reference.year - (label > reference.strftime("%m-%d"))
+                        day = _iso_day(f"{year}-{label}")
+                if day:
+                    candidate[day] = row
+            if not candidate:
+                continue
+            if not by_day:
+                by_day = candidate
+                dates = {day[5:]: day for day in by_day}
+            elif totals(candidate) == totals(by_day) and all(
+                    row.get("thisVPq") is not None for day, row in candidate.items()
+                    if _safe_float(row["dayElePq"]) is not None):
+                by_day.update({day: row for day, row in candidate.items() if day in by_day})
+                return _dated_rows(by_day)
+            if key == "sevenEleList":
+                break
+    return _dated_rows(by_day)
+
+
+def _dated_rows(rows):
+    return [dict(row, day=day) for day, row in sorted(rows.items(), reverse=True)]
+
+
+def _iso_day(value):
+    text = str(value or "").strip().replace("/", "-")
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def usage_owners(components):
+    """Collect plain meter IDs. consNo can also contain an opaque value."""
+    owners = set()
+    for component in components:
+        data = component.get("data") or {}
+        for key in ("consInfo", "consInfoobj", "powerData", "tableData_t"):
+            obj = data.get(key)
+            if not isinstance(obj, dict):
+                continue
+            for item in (obj, obj.get("dataInfo") or {}):
+                for field in ("consNo_dst", "consNo"):
+                    value = str(item.get(field) or "").strip()
+                    if re.fullmatch(r"\d{13}", value):
+                        owners.add(value)
+    bill_id = normalize_bill_detail(components).get("user_id")
+    if re.fullmatch(r"\d{13}", str(bill_id)):
+        owners.add(str(bill_id))
+    return owners
+
+
+def has_month_range(components):
+    # Missing readings still count towards the range returned by the server.
+    rows = _daily_rows(components)
+    if not rows:
+        return False
+    span = date.fromisoformat(rows[0]["day"]) - date.fromisoformat(rows[-1]["day"])
+    # Some portal responses include both endpoints of a 30-day interval.
+    return span.days in (29, 30)
+
+
 def normalize_usage(components: list[dict[str, Any]]) -> dict[str, Any]:
     """从Vue状态中提取用电量数据（年度汇总、月度、每日分时）。"""
-    power_data = _first_data_value(components, "powerData") or _first_data_value(components, "tableData_t") or {}
+    power_data = next((data for key in ("powerData", "tableData_t")
+                       for data in _data_values(components, key)
+                       if isinstance(data, dict) and data.get("dataInfo")), {})
     info = power_data.get("dataInfo") or {}
     month_rows = power_data.get("mothEleList") or _first_data_value(components, "mothData") or []
 
-    daily_rows = []
-    for key in ("tableData", "new_sevenEleList", "sevenEleList"):
-        for row in _data_values(components, key):
-            if isinstance(row, list) and row and any(
-                item.get("thisVPq") is not None for item in row if isinstance(item, dict)
-            ):
-                daily_rows = row
-                break
-        if daily_rows:
-            break
+    daily_rows = _daily_rows(components)
 
     return {
         "year": str(info.get("year") or _first_data_value(components, "queryYear") or ""),
@@ -126,7 +241,8 @@ def normalize_usage(components: list[dict[str, Any]]) -> dict[str, Any]:
 
 def normalize_bill_detail(components: list[dict[str, Any]]) -> dict[str, Any]:
     """从Vue状态中提取月度账单详情，含分时电价明细。"""
-    bill = (_first_data_value(components, "billList") or [{}])[0]
+    bills = _first_data_value(components, "billList")
+    bill = bills[0] if isinstance(bills, list) and bills else {}
     if not isinstance(bill, dict):
         bill = {}
     basic = bill.get("basicInfo") or {}
@@ -184,10 +300,10 @@ def _normalize_daily_row(row: dict[str, Any]) -> Optional[dict[str, Any]]:
     return {
         "date": date,
         "total_usage": total,
-        "valley_usage": _safe_float(row.get("thisVPq"), default=0.0),
-        "flat_usage": _safe_float(row.get("thisNPq"), default=0.0),
-        "peak_usage": _safe_float(row.get("thisPPq"), default=0.0),
-        "tip_usage": _safe_float(row.get("thisTPq"), default=0.0),
+        "valley_usage": _safe_float(row.get("thisVPq")),
+        "flat_usage": _safe_float(row.get("thisNPq")),
+        "peak_usage": _safe_float(row.get("thisPPq")),
+        "tip_usage": _safe_float(row.get("thisTPq")),
     }
 
 

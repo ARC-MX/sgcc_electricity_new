@@ -22,7 +22,7 @@ from captcha_text_sequence import solve_text_sequence_captcha
 import vue_state
 import sgcc_session
 from sgcc_session import FetchStopped
-from accounts import account_state, select_account
+from accounts import RangeUnavailable, account_state, select_account, wait_for_usage
 
 # CloakBrowser: C++ 源码级隐身 Chromium，Playwright 的 drop-in 替代
 # 延迟导入，避免 DEBUG_MODE 下无意义的联网更新检查
@@ -914,10 +914,19 @@ class DataFetcher:
                     self._browser = self._pw.chromium.launch()
                     self._page = (sgcc_session.login(self._browser) if scan
                                   else sgcc_session.restore_session(self._browser))
+                    if scan:
+                        # The redirected page has confirmed the login. Preserve it
+                        # even if the first balance query or another account fails.
+                        sgcc_session.save_session(self._page)
                 self._fetch_accounts()
                 sgcc_session.save_session(self._page)
-            except Exception:
+            except sgcc_session.LoginRequired:
                 self._close_browser()
+                raise
+            except Exception:
+                page = getattr(self, "_page", None)
+                if not page or page.is_closed() or not self._browser.is_connected():
+                    self._close_browser()
                 raise
             return
 
@@ -955,10 +964,10 @@ class DataFetcher:
             try:
                 if index:
                     self._page.goto(BALANCE_URL, wait_until="domcontentloaded")
-                select_account(self._page, user_id)
+                switched = select_account(self._page, user_id)
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
                 account_state(self._page, expected=user_id)
-                balance, ldd, ldu, yc, yu, mc, mu, td, eb, bt = self._get_all_data(user_id)
+                balance, ldd, ldu, yc, yu, mc, mu, td, eb, bt = self._get_all_data(user_id, switched)
                 if all(value is None for value in (ldu, yu, mu)):
                     raise FetchStopped("没有有效的用电量，保留原缓存")
                 updator.update_one_userid(
@@ -972,8 +981,37 @@ class DataFetcher:
         if failures:
             raise FetchStopped(f"{failures} 个户号抓取失败，等待下次任务")
 
-    def _get_all_data(self, user_id):
+    def _usage_snapshot(self, user_id):
+        page = self._page
+        state = account_state(page)
+        previous = None
+        try:
+            if state["current"] != user_id:
+                # Allow the default account to settle, even if it has no bills.
+                wait_for_usage(page, state["current"])
+                previous = vue_state.capture_usage(page)
+                select_account(page, user_id)
+            components, usage = wait_for_usage(page, user_id, previous=previous)
+            if os.getenv("DAILY_FETCH_DAYS", "7") == "30" and not vue_state.has_month_range(components):
+                try:
+                    page.locator("#tab-second").click(timeout=5000)
+                    radio = page.locator("label.el-radio").filter(has_text="近30天")
+                    radio.wait_for(state="visible", timeout=5000)
+                    radio.click(timeout=5000)
+                    components, usage = wait_for_usage(page, user_id, previous=previous, require_full=True)
+                except (PltTimeout, RangeUnavailable) as exc:
+                    logging.warning("近30天选项不可用或查询超时，保留切换前的日数据 (%s)", type(exc).__name__)
+            return components, usage
+        finally:
+            if previous is not None:
+                previous.dispose()
+
+    def _get_all_data(self, user_id, switched=False):
         logging.info(f"[{user_id}] 正在获取电费余额...")
+        enhanced_balance = vue_state.normalize_balance(vue_state.selected_vue_data(self._page))
+        owner = enhanced_balance.get("user_id")
+        if (switched or owner) and str(owner) != user_id:
+            raise FetchStopped("无法确认余额数据属于目标户号")
         balance = self._get_electric_balance()
         if balance is None:
             logging.error(f"[{user_id}] 获取电费余额失败")
@@ -984,33 +1022,11 @@ class DataFetcher:
         if user_name:
             logging.info(f"[{user_id}] 用户名: {user_name}")
 
-        enhanced_balance = vue_state.normalize_balance(vue_state.selected_vue_data(self._page))
-        if enhanced_balance.get("user_id") and str(enhanced_balance["user_id"]) != user_id:
-            raise FetchStopped("余额数据户号不一致")
-
         logging.info(f"[{user_id}] 正在切换到用电量页面...")
         self._page.goto(ELECTRIC_USAGE_URL, wait_until="domcontentloaded")
-        select_account(self._page, user_id)
-        time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-        if os.getenv("DAILY_FETCH_DAYS", "7") == "30":
-            self._page.locator("#tab-second").click(timeout=5000)
-            radio = self._page.locator("label.el-radio").filter(has_text="近30天")
-            if radio.is_visible():
-                radio.click(timeout=5000)
-                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-        account_state(self._page, expected=user_id)
-
-        # ── Vue state 优先：一次性提取年度/月度/每日/分时数据 ──
-        usage_info = None
-        try:
-            components = vue_state.selected_vue_data(self._page)
-            usage_info = vue_state.normalize_usage(components)
-            if usage_info:
-                logging.info(f"[{user_id}] Vue state 提取成功: 年度={usage_info.get('year')}, "
-                             f"月度={len(usage_info.get('months', []))}条, "
-                             f"日数据={len(usage_info.get('daily', []))}条")
-        except Exception as e:
-            logging.warning(f"[{user_id}] Vue state 提取失败: {e}")
+        components, usage_info = self._usage_snapshot(user_id)
+        logging.info(f"[{user_id}] Vue state 提取成功: 年度={usage_info.get('year')}, "
+                     f"月度={len(usage_info['months'])}条, 日数据={len(usage_info['daily'])}条")
 
         # ── 年度数据 ──
         if usage_info and usage_info.get("yearly_usage") is not None:
@@ -1066,14 +1082,16 @@ class DataFetcher:
         elif not usage_info:
             logging.info(f"[{user_id}] Vue state 不可用，跳过分时数据")
 
-        # ── 电费账单明细（仅 Vue state，无 DOM 兜底） ──
+        # Only use the bill from the same validated snapshot as the usage.
+        if all(value is None for value in (last_daily_usage, yearly_usage, month_usage)):
+            raise FetchStopped("没有有效的用电量，保留原缓存")
         bill_tou_data = None
         if self.db is not None:
-            try:
-                bill_tou_data = self._get_bill_detail(user_id)
-            except Exception as e:
-                logging.warning(f"[{user_id}] 电费账单分时数据获取失败: {e}")
+            bill = vue_state.normalize_bill_detail(components)
+            if bill["month"] and str(bill["user_id"]) == user_id:
+                bill_tou_data = bill
 
+        account_state(self._page, expected=user_id)
         # ── 数据库存储 ──
         if self.db is not None:
             logging.info(f"[{user_id}] 数据库类型: {self.db_type}, 开始保存数据到数据库")
@@ -1083,6 +1101,7 @@ class DataFetcher:
                 usage_list = [str(d.get("total_usage", "")) for d in usage_info["daily"]]
             else:
                 date_list, usage_list = self._get_daily_usage_data()
+            account_state(self._page, expected=user_id)
             self._save_user_data(
                 user_id, balance, enhanced_balance,
                 last_daily_date, last_daily_usage,
@@ -1333,23 +1352,6 @@ class DataFetcher:
         except Exception as e:
             logging.warning(f"获取展开行分时电量失败: {e}")
         return tou_rows
-
-    def _get_bill_detail(self, user_id):
-        """从用电量页面通过 Vue state 获取月度分时电量"""
-        logging.info(f"[{user_id}] 尝试获取电费账单分时数据...")
-        try:
-            components = vue_state.selected_vue_data(self._page)
-            bill = vue_state.normalize_bill_detail(components)
-            if not bill.get("month"):
-                logging.info(f"[{user_id}] 电费账单分时数据为空（billList 无数据），跳过")
-                return None
-            logging.info(f"[{user_id}] 账单分时数据: {bill['month']}, "
-                         f"谷={bill.get('valley_usage')}, 平={bill.get('flat_usage')}, "
-                         f"峰={bill.get('peak_usage')}, 尖={bill.get('tip_usage')}")
-            return bill
-        except Exception as e:
-            logging.warning(f"[{user_id}] 获取账单分时数据异常: {e}")
-            return None
 
     def _save_user_data(self, user_id, balance, enhanced_balance,
                         last_daily_date, last_daily_usage,

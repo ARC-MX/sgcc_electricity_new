@@ -141,9 +141,29 @@
 
 ### 准备配置
 
-首次安装时在主机上执行以下命令。已有部署请直接编辑原来的 `.env`，保留 HA 地址和令牌。
+已有部署请保留原来的 `.env`，不要用示例文件覆盖。试用前请在旧部署目录执行 `docker compose down`，保留数据目录并释放容器名。只执行 `docker stop` 仍会占用 `sgcc_electricity` 这个名字。
+
+**试用 PR #294**。在新的目录检出 PR 源码，先配置挂载，再启动服务。以下命令适用于使用 v1.8.1 Playwright 镜像的 Docker Compose 环境。
 
 ```bash
+git clone https://github.com/ARC-MX/sgcc_electricity_new.git sgcc-pr294
+cd sgcc-pr294
+git fetch origin refs/pull/294/head
+git switch --detach FETCH_HEAD
+test -f scripts/sgcc_session.py
+cp example.env .env
+cat > docker-compose.override.yml <<'YAML'
+services:
+  sgcc_electricity_app:
+    volumes:
+      - ./scripts:/app:ro
+YAML
+```
+
+此配置保留原来的 `/data` 挂载，用当前源码覆盖镜像内的 `/app`。确认 `docker compose config --quiet` 通过后再继续。使用已包含扫码功能的正式镜像时，可跳过 PR 检出和挂载，首次安装只需克隆主仓库并复制配置。
+
+```bash
+# 仅限正式镜像，已执行上方试用步骤的用户请跳过
 git clone https://github.com/ARC-MX/sgcc_electricity_new.git
 cd sgcc_electricity_new
 cp example.env .env
@@ -162,7 +182,7 @@ HASS_TOKEN=替换为自己的长期访问令牌
 | 参数 | 说明 |
 | --- | --- |
 | `IGNORE_USER_ID` | 不需要更新的完整户号，用英文逗号分隔。抓取和缓存重发都会跳过这些户号。 |
-| `DAILY_FETCH_DAYS` | 默认取近 7 天。官网提供「近30天」时可设置为 `30`。 |
+| `DAILY_FETCH_DAYS` | 默认取近 7 天。官网提供「近30天」时可设置为 `30`。若无法确认查询范围，日志会提示并保留切换前的数据。 |
 | `JOB_START_TIME` | 默认 `07:00`。启动时随机前后调整最多 10 分钟，每天执行两次，间隔 12 小时。 |
 | `CACHE_REPUBLISH_INTERVAL` | 默认每 60 分钟向 HA 重发当天缓存。缓存过期时等待定时抓取，不会因重发失败而反复登录。 |
 | `DATA_RETENTION_DAYS` | 数据库中每日明细的保留天数，与页面查询范围独立。 |
@@ -175,8 +195,6 @@ docker compose logs --tail=30 sgcc_electricity_app
 ```
 
 启动时优先恢复当天缓存。没有可用缓存时，密码模式会尝试登录，扫码模式会尝试恢复已保存的会话。首次使用扫码模式时，提示「无法读取国网会话」是正常的，继续下一步即可。
-
-> **从源码试用**：若当前镜像没有 `/app/sgcc_session.py`，请先确认本地源码包含 `scripts/sgcc_session.py`。使用 v1.8.1 的 Playwright 镜像时，可在 `docker-compose.yml` 的 `sgcc_electricity_app.volumes` 下保留原有 `/data` 挂载，新增一行 `- ./scripts:/app:ro`，再执行 `docker compose up -d --force-recreate`。镜像包含新功能后可以移除此挂载并重建容器。
 
 ### 扫码登录与重新登录
 
@@ -371,7 +389,7 @@ docker compose pull
 docker compose up -d
 ```
 
-更新镜像会重建容器。扫码模式下请检查下一次抓取日志，确认会话仍然有效。
+如果试用时创建了仅用于挂载源码的 `docker-compose.override.yml`，切回包含新功能的正式镜像前先移走该文件。更新镜像会重建容器。扫码模式下请检查下一次抓取日志，确认会话仍然有效。
 
 ## 4）ha内数据展示
 

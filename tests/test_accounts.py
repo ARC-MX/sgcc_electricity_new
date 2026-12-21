@@ -10,13 +10,20 @@ from playwright.sync_api import sync_playwright
 
 import main
 import sgcc_session
-from accounts import FetchStopped, account_state, select_account
+from accounts import FetchStopped, RangeUnavailable, account_state, select_account, wait_for_usage
 from data_fetcher import DataFetcher
 from sensor_updator import SensorUpdator
-from vue_state import normalize_usage
+from vue_state import capture_usage, has_month_range, normalize_usage, usage_owners
 
 FIRST = "1000000000001"
 SECOND = "1000000000002"
+
+
+def readings(uid, value, day="2026-01-01"):
+    return {"consInfo": {"consNo_dst": uid},
+            "powerData": {"dataInfo": {"totalEleNum": value},
+                          "mothEleList": [{"month": "202601", "monthEleNum": value}]},
+            "sevenEleList": [{"day": day, "dayElePq": value}]}
 
 
 class AccountsTest(unittest.TestCase):
@@ -85,6 +92,119 @@ class AccountsTest(unittest.TestCase):
     def test_single_account_label(self):
         self.page.set_content('<div class="houseNum"><li>用电户号：1000000000001</li></div>')
         self.assertEqual(account_state(self.page)["ids"], [FIRST])
+
+
+    def test_wait_for_options_after_selection_and_partial_registration(self):
+        self.page.evaluate("""() => {
+            const vm = selector.__vue__;
+            const [b,a] = vm.options;
+            selector.parentElement.parentElement.__vue__ = {
+                dataLists: [{consNo_dst:a.value}, {consNo_dst:b.value}]};
+            vm.options = [];
+            setTimeout(() => vm.options.push(a), 80);
+            setTimeout(() => vm.options.push(b), 220);
+        }""")
+        self.assertEqual(account_state(self.page, timeout=3000)["ids"], [FIRST, SECOND])
+
+    def test_stale_bill_and_partial_refresh_are_rejected(self):
+        self.page.evaluate("data => document.body.__vue__ = data", readings(FIRST, 10))
+        prev = capture_usage(self.page)
+        self.addCleanup(prev.dispose)
+        select_account(self.page, SECOND)
+        data = readings(SECOND, 20)
+        data["billList"] = [{"ym": "202601", "basicInfo": {"consNo": FIRST}}]
+        self.page.evaluate("""data => {
+            data.sevenEleList = document.body.__vue__.sevenEleList;
+            document.body.__vue__ = data;
+        }""", data)
+        with self.assertRaisesRegex(FetchStopped, "账单户号"):
+            wait_for_usage(self.page, SECOND, previous=prev, timeout=0)
+        self.page.evaluate("""() => {
+            const data = document.body.__vue__;
+            data.billList = [];
+            data.sevenEleList[0].dayElePq = 10;
+        }""")
+        with self.assertRaisesRegex(FetchStopped, "刷新"):
+            wait_for_usage(self.page, SECOND, previous=prev, timeout=0)
+
+    def test_usage_waits_for_late_daily_payload(self):
+        self.page.evaluate("""([a,b]) => {
+            document.body.__vue__ = a;
+            const click = options[2].onclick;
+            options[2].onclick = () => {
+                click();
+                a.consInfo = b.consInfo;
+                setTimeout(() => a.powerData = b.powerData, 80);
+                setTimeout(() => a.sevenEleList = b.sevenEleList, 400);
+            };
+        }""", [readings(FIRST, 10), readings(SECOND, 20)])
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher._page = self.page
+        with patch.dict(os.environ, DAILY_FETCH_DAYS="7"):
+            _, data = fetcher._usage_snapshot(SECOND)
+        self.assertEqual(data["yearly_usage"], 20)
+        self.assertEqual(data["daily"][0]["total_usage"], 20)
+
+    def test_equal_readings_on_distinct_accounts(self):
+        self.page.evaluate("""([a,b]) => {
+            document.body.__vue__ = a;
+            const click = options[2].onclick;
+            options[2].onclick = () => {
+                click();
+                document.body.__vue__ = b;
+            };
+        }""", [readings(FIRST, 0), readings(SECOND, 0)])
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher._page = self.page
+        components, usage = fetcher._usage_snapshot(SECOND)
+        self.assertEqual(usage_owners(components), {SECOND})
+        self.assertEqual(usage["yearly_usage"], 0)
+
+    def test_switch_from_default_without_bills(self):
+        self.page.evaluate("""([a,b]) => {
+            a.powerData = {};
+            a.sevenEleList[0].dayElePq = '-';
+            document.body.__vue__ = a;
+            const click = options[2].onclick;
+            options[2].onclick = () => {
+                click();
+                document.body.__vue__ = b;
+            };
+        }""", [readings(FIRST, 0), readings(SECOND, 10)])
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher._page = self.page
+        with patch("data_fetcher.wait_for_usage",
+                   side_effect=lambda *a, **kw: wait_for_usage(*a, **kw, timeout=100)):
+            _, usage = fetcher._usage_snapshot(SECOND)
+        self.assertEqual(usage["yearly_usage"], 10)
+
+    def test_wait_for_30_day_control_and_result(self):
+        self.page.evaluate("""data => {
+            document.body.__vue__ = data;
+            const tab = document.createElement('button');
+            tab.id = 'tab-second';
+            document.body.append(tab);
+            tab.onclick = () => setTimeout(() => {
+                const radio = document.createElement('label');
+                radio.className = 'el-radio';
+                radio.textContent = '近30天';
+                radio.onclick = () => setTimeout(() => {
+                    data.sevenEleList.push({day:'2025-12-03', dayElePq:3});
+                }, 350);
+                document.body.append(radio);
+            }, 150);
+        }""", readings(FIRST, 5))
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher._page = self.page
+        with patch.dict(os.environ, DAILY_FETCH_DAYS="30"):
+            components, data = fetcher._usage_snapshot(FIRST)
+        self.assertTrue(has_month_range(components))
+        self.assertEqual(data["daily"][-1]["date"], "2025-12-03")
+
+    def test_unchanged_week_does_not_pass_month_check(self):
+        self.page.evaluate("data => document.body.__vue__ = data", readings(FIRST, 1))
+        with self.assertRaises(RangeUnavailable):
+            wait_for_usage(self.page, FIRST, require_full=True, timeout=0)
 
 
 class FetchTest(unittest.TestCase):
@@ -183,3 +303,69 @@ class FetchTest(unittest.TestCase):
             fetcher._fetch_accounts()
         select.assert_called_once_with(fetcher._page, FIRST)
         updater.return_value.update_one_userid.assert_not_called()
+
+    def test_first_scan_survives_failed_account(self):
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher.qr_mode = True
+        page = Mock()
+        page.is_closed.return_value = False
+        fetcher._fetch_accounts = Mock(side_effect=[FetchStopped("部分抓取失败"), None])
+        with patch("data_fetcher.sync_playwright") as pw, \
+                patch.object(sgcc_session, "login", return_value=page) as login, \
+                patch.object(sgcc_session, "save_session") as save:
+            with self.assertRaises(FetchStopped):
+                fetcher.fetch(scan=True)
+            save.assert_called_once_with(page)
+            fetcher._browser.close.assert_not_called()
+            fetcher.fetch()
+            login.assert_called_once()
+            pw.assert_called_once()
+
+    def test_expired_qr_session_is_closed(self):
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher.qr_mode = True
+        fetcher._page = Mock()
+        fetcher._page.is_closed.return_value = False
+        browser = fetcher._browser = Mock()
+        fetcher._fetch_accounts = Mock(side_effect=sgcc_session.LoginRequired("登录失效"))
+        with self.assertRaises(sgcc_session.LoginRequired):
+            fetcher.fetch()
+        browser.close.assert_called_once()
+
+    def test_new_year_pairs_chart_with_actual_dates(self):
+        rows = [{"day": "2025-12-31", "dayElePq": 5}, {"day": "2026-01-01", "dayElePq": 6}]
+        chart = [{"day": "01/01", "dayElePq": 6, "thisVPq": 2},
+                 {"day": "12/31", "dayElePq": 5, "thisVPq": 1}]
+        for extra in ({"sevenEleList": rows}, {"end": "2026-01-02"}):
+            result = normalize_usage([{"data": {"new_sevenEleList": chart, **extra}}])["daily"]
+            self.assertEqual([(r["date"], r["valley_usage"]) for r in result],
+                             [("2026-01-01", 2), ("2025-12-31", 1)])
+
+    def test_month_timeout_preserves_valid_week_and_warns(self):
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher._page = Mock()
+        week = [{"data": readings(FIRST, 5)}]
+        with patch.dict(os.environ, DAILY_FETCH_DAYS="30"), \
+                patch("data_fetcher.account_state", return_value={"current": FIRST}), \
+                patch("data_fetcher.wait_for_usage",
+                      side_effect=[(week, normalize_usage(week)), RangeUnavailable()]), \
+                self.assertLogs(level="WARNING") as logs:
+            components, data = fetcher._usage_snapshot(FIRST)
+        self.assertIn("近30天", logs.output[0])
+        self.assertEqual(components, week)
+        self.assertEqual(data["daily"][0]["total_usage"], 5)
+
+    def test_different_daily_lists_must_not_be_joined(self):
+        current = [{"day": "2026-01-01", "dayElePq": 10}, {"day": "2026-01-02", "dayElePq": 12}]
+        stale = [{"day": "2026-01-01", "dayElePq": 10, "thisVPq": 9},
+                 {"day": "2026-01-02", "dayElePq": 11, "thisVPq": 2}]
+        extra = [{"day": "2026-01-03", "dayElePq": 17}]
+        result = normalize_usage([{"data": {"sevenEleList": current}},
+                                  {"data": {"tableData": stale, "sevenEleList": extra}}])
+        self.assertEqual([(r["date"], r["valley_usage"]) for r in result["daily"]],
+                         [("2026-01-02", None), ("2026-01-01", None)])
+
+    def test_masked_bill_is_not_a_conflicting_plain_id(self):
+        data = readings(FIRST, 1)
+        data["billList"] = [{"ym": "202601", "basicInfo": {"consNo": "123****5678"}}]
+        self.assertEqual(usage_owners([{"data": data}]), {FIRST})
