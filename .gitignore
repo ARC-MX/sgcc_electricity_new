@@ -175,3 +175,5 @@ debug_captcha_opencv
 homeassistant_sgcc_sensors
 .claude
 .mimocode
+.env.bak.*
+sgcc_session/
