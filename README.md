@@ -71,22 +71,21 @@
 > - `linux/arm64`：适用于 ARMv8 架构的 Linux 系统，例如树莓派3+，N1盒子等。
 > - `linux/armv7`，暂不提供 ARMv7 架构的 Linux 系统，例如树莓派2，玩客云等，主要原因是onnx-runtime没有armv7版本的库，用户可以参考 [https://github.com/nknytk/built-onnxruntime-for-raspberrypi-linux.git](https://github.com/nknytk/built-onnxruntime-for-raspberrypi-linux.git)自行安装库然后编译docker镜像。
 
-## 实现流程
+## 选择登录方式
 
-通过 Python 的 **Playwright** 自动化获取国家电网官网的电费电量数据，绕过网站的反爬虫检测。
+程序使用 Playwright 访问国网官网，从页面读取余额、电量和电费，通过 Home Assistant 的 [REST API](https://developers.home-assistant.io/docs/api/rest/) 更新传感器。
 
-登录支持两种模式，验证码均由**大模型（LLM）视觉识别**自动解算：
+| 方式 | 配置 | 需要准备 |
+| --- | --- | --- |
+| 账号密码（默认） | `LOGIN_MODE=password` | 国网账号、密码及支持图片输入的模型 API Key |
+| 网上国网 App 扫码 | `LOGIN_MODE=qr` | 已绑定电表的网上国网 App，无需密码和模型 API Key |
+| 短信验证码（本机调试） | `LOGIN_MODE=password`、`DEBUG_MODE=true` | 手机号、图形界面及模型 API Key |
 
-| 登录方式                        | 验证码类型                   | LLM 方案                                | 适用场景 |
-| ------------------------------- | ---------------------------- | --------------------------------------- | -------- |
-| 密码登录                        | 腾讯**图标点击**验证码 | DOM 提取参考图标 + 主图 → 图标匹配定位 | 生产环境 |
-| 短信验证码登录 (`DEBUG_MODE`) | 腾讯**文字顺序**验证码 | 截图 + LLM 读提示文字 → 按顺序点击汉字 | 本机调试 |
-
-Cookie 自动持久化到 `data/sgcc_cookies.json`，下次启动时复用，避免频繁登录触发风控。数据获取优先使用页面 **Vue 状态注入**（一次性提取年度/月度/日分时数据），DOM 方式兜底。获取数据后通过 Home Assistant 的 [REST API](https://developers.home-assistant.io/docs/api/rest/) 将实体状态 POST 更新到 Home Assistant。
+扫码模式只在用户发起请求后生成二维码。登录失效时需重新扫码，程序不会自动切换到密码登录。国网仍可能要求额外安全验证。
 
 # 安装与部署
 
-## 0）获取大模型 API Key（必读）
+## 0）获取大模型 API Key（扫码用户跳过此节）
 
 本项目使用**硅基流动（SiliconFlow）** 的 **Qwen/Qwen3.5-35B-A3B** 多模态大模型自动解算国家电网验证码。支持任意 OpenAI 兼容 API。
 
@@ -138,164 +137,82 @@ Cookie 自动持久化到 `data/sgcc_cookies.json`，下次启动时复用，避
 
   token获取方法参考[https://blog.csdn.net/qq_25886111/article/details/106282492](https://blog.csdn.net/qq_25886111/article/details/106282492)
 
-## 3）docker镜像部署，速度快
+## 3）Docker 部署
 
-1. 安装docker和homeassistant，[Homeassistant极简安装法](https://github.com/renhaiidea/easy-homeassistant)。
-2. 克隆仓库
+### 准备配置
+
+首次安装时在主机上执行以下命令。已有部署请直接编辑原来的 `.env`，保留 HA 地址和令牌。
 
 ```bash
 git clone https://github.com/ARC-MX/sgcc_electricity_new.git
-# 如果github网络环境不好的话可以使用国内镜像，完全同步的，个人推荐使用国内镜像
-# git clone https://gitee.com/ARC-MX/sgcc_electricity_new.git
 cd sgcc_electricity_new
-```
-
-3. 创建环境变量文件
-
-```bash
 cp example.env .env
-vim .env           # 参考以下文件编写.env文件
 ```
+
+编辑 `.env`。以下为扫码模式的最小示例，HA 地址应能从容器内访问。
+
+```dotenv
+LOGIN_MODE=qr
+HASS_URL=http://homeassistant.local:8123
+HASS_TOKEN=替换为自己的长期访问令牌
+```
+
+使用密码登录时，将 `LOGIN_MODE` 改为 `password`，并按 [example.env](example.env) 设置 `PHONE_NUMBER`、`PASSWORD`、`LLM_API_KEY` 和模型参数。其他可选配置也见该文件。
+
+| 参数 | 说明 |
+| --- | --- |
+| `IGNORE_USER_ID` | 不需要更新的完整户号，用英文逗号分隔。抓取和缓存重发都会跳过这些户号。 |
+| `DAILY_FETCH_DAYS` | 默认取近 7 天。官网提供「近30天」时可设置为 `30`。 |
+| `JOB_START_TIME` | 默认 `07:00`。启动时随机前后调整最多 10 分钟，每天执行两次，间隔 12 小时。 |
+| `CACHE_REPUBLISH_INTERVAL` | 默认每 60 分钟向 HA 重发当天缓存。缓存过期时等待定时抓取，不会因重发失败而反复登录。 |
+| `DATA_RETENTION_DAYS` | 数据库中每日明细的保留天数，与页面查询范围独立。 |
+
+### 启动服务
 
 ```bash
-### 以下项都需要修改
-## 国网登录信息
-# 修改为自己的登录账号
-PHONE_NUMBER="xxx" 
-# 修改为自己的登录密码
-PASSWORD="xxxx" 
-# 排除指定用户ID，如果出现一些不想检测的ID或者有些充电、发电帐号、可以使用这个环境变量，如果有多个就用","分隔，","之间不要有空格
-IGNORE_USER_ID=xxxxxxx,xxxxxxx,xxxxxxx
-
-# DB_TYPE 数据储存类型 SQLITE / MYSQL w，默认未NONE 不进行数据储存
-DB_TYPE=NONE
-
-# sqlite 数据库名，默认为homeassistant
-DB_NAME="homeassistant.db"
-# COLLECTION_NAME默认为electricity_daily_usage_{国网用户id}，不支持修改。
-
-# mysql 的数据库配置
-MYSQL_HOST="mysql.lan"
-MYSQL_USER="user"
-MYSQL_PASSWORD="password"
-MYSQL_DATABASE="sgcc"
-MYSQL_PORT=3306
-
-## homeassistant配置
-# 改为你的localhost为你的homeassistant地址
-HASS_URL="http://localhost:8123/" 
-# homeassistant的长期令牌
-HASS_TOKEN="eyxxxxx"
-
-## selenium运行参数
-# 任务开始时间，24小时制，例如"07:00”则为每天早上7点执行，第一次启动程序如果时间晚于早上7点则会立即执行一次，每隔12小时执行一次。
-JOB_START_TIME="07:00"
-# 每次操作等待时间，推荐设定范围为[2,30]，该值表示每次点击网页后所要等待数据加载的时间，如果出现“no such element”诸如此类的错误可适当调大该值，如果硬件性能较好可以适当调小该值
-RETRY_WAIT_TIME_OFFSET_UNIT=15
-
-
-## 记录的天数, 仅支持填写 7 或 30
-# 国网原本可以记录 30 天,现在不开通智能缴费只能查询 7 天造成错误
-DATA_RETENTION_DAYS=7
-
-## PUSH_TYPE 余额不足提醒方式 PUSHPLUS / URLPUSH ，默认为None不通知
-PUSH_TYPE=None
-# 余额提现阈值，通知类型PUSHPLUS / URLPUSH 都生效
-BALANCE=5.0
-# pushplus token 如果有多个就用","分隔，","之间不要有空格，单个就不要有","
-PUSHPLUS_TOKEN=xxxxxxx,xxxxxxx,xxxxxxx
-
-# url_push 地址 通知body {"user_id": user_id, "balance": balance}
-PUSH_URL="http://push.lan/notify"
-
-# 密码登录失败（登录次数过多等）的备选方案
-LOGIN_FALLBACK='qrcode'
-# 二维码的提交地址
-PUSH_QRCODE_URL="http://push.lan/qrcode"
-
-# 二维码扫描后的最多等待时间 = QR_CODE_LOGIN_WAIT_COUNT x QR_CODE_LOGIN_WAIT_TIME_INTERVAL_UNIT
-# 测试发现二维码默认有效期限为60s
-#二维码登录等待次数
-QR_CODE_LOGIN_WAIT_COUNT=30
-#二维码登录等待间隔
-QR_CODE_LOGIN_WAIT_TIME_INTERVAL_UNIT=10
-
-## 浏览器反检测参数（可选，默认值即可正常工作）
-# 浏览器语言
-# BROWSER_LANGUAGE=zh-HK,zh,en-US,en
-# 浏览器窗口尺寸
-# BROWSER_WINDOW_SIZE=1158,848
-# 设备像素比
-# BROWSER_DEVICE_SCALE_FACTOR=2
-# 自定义 User-Agent（留空使用 Chrome 默认）
-# BROWSER_USER_AGENT=
-
-## ONNX Runtime 线程数限制（可选）
-# 在 Docker 中限制了 CPU 数量时，设置此项可消除线程亲和度错误
-# 建议设置为 Docker 分配的 CPU 核心数
-# OP_NUM_THREADS=2
-
-## 大模型验证码识别配置（必填）
-# 默认硅基流动 Qwen 多模态模型（DeepSeek 等纯文本模型不支持图片识别）
-LLM_API_KEY="your-api-key-here"
-LLM_BASE_URL="https://api.siliconflow.cn/v1"
-LLM_MODEL="Qwen/Qwen3.5-35B-A3B"
-
-## 调试模式（可选）
-# 设置为 true 启用调试模式（仅限本机运行，Docker 中无效）：
-#   浏览器窗口可见 — 可观察完整自动化操作过程
-#   短信验证码登录 — 通过弹窗输入短信码，验证码由 LLM 自动解算
-# DEBUG_MODE=false
-
-## 用户名映射（可选）
-# 为每个户号指定友好名称，格式：户号:名称,户号:名称
-# USER_NAMES="1234567890:家庭用电,0987654321:公司用电"
+docker compose up -d
+docker compose logs --tail=30 sgcc_electricity_app
 ```
 
-4. 运行
+启动时优先恢复当天缓存。没有可用缓存时，密码模式会尝试登录，扫码模式会尝试恢复已保存的会话。首次使用扫码模式时，提示「无法读取国网会话」是正常的，继续下一步即可。
 
-  我已经优化了镜像环境，将镜像的地址配置为阿里云，如果要使用docker hub的源可以将docker-compose.yml中
-  image: registry.cn-hangzhou.aliyuncs.com/arcw/sgcc_electricity:latest 改为 arcw/sgcc_electricity:latest
+> **从源码试用**：若当前镜像没有 `/app/sgcc_session.py`，请先确认本地源码包含 `scripts/sgcc_session.py`。使用 v1.8.1 的 Playwright 镜像时，可在 `docker-compose.yml` 的 `sgcc_electricity_app.volumes` 下保留原有 `/data` 挂载，新增一行 `- ./scripts:/app:ro`，再执行 `docker compose up -d --force-recreate`。镜像包含新功能后可以移除此挂载并重建容器。
 
-```bash
-运行获取传感器名称
-docker-compose up -d
-docker-compose logs sgcc_electricity_app
-```
+### 扫码登录与重新登录
 
-运行成功应该显示如下日志：
+1. 在 Docker 主机上执行以下命令。若已修改容器名，请将 `sgcc_electricity` 替换为实际名称。
 
-```bash
-2026-07-24 07:00:15  [INFO    ] ---- 程序开始，当前仓库版本为1.x.x
-2026-07-24 07:00:15  [INFO    ] ---- 当前登录的用户名为: xxxxxx
-2026-07-24 07:00:16  [INFO    ] ---- Browser ready (standard + stealth)
-2026-07-24 07:00:30  [INFO    ] ---- 已输入用户名: 138xxxxxxxx
-2026-07-24 07:00:45  [INFO    ] ---- Cookie 有效，跳过登录
-2026-07-24 07:00:52  [INFO    ] ---- [640xxxxxxxxx] 电费余额: 27.66 元
-2026-07-24 07:01:05  [INFO    ] ---- [640xxxxxxxxx] 年度用电量: 1691 度, 年度电费: 758.57 元 (Vue)
-2026-07-24 07:01:15  [INFO    ] ---- [640xxxxxxxxx] 2026-07: 用电 169 度, 电费 75.81 元 (Vue)
-2026-07-24 07:01:20  [INFO    ] ---- [640xxxxxxxxx] 最近用电: 2026-07-23 6.56 度 (Vue)
-2026-07-24 07:01:30  [INFO    ] ---- Home Assistant 传感器更新完成!
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 01 月 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 02 月 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 2024-03-01-2024-03-31 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:55  [INFO    ] ---- Get month power charge for xxxxxxx successfully, 2024-04-01-2024-04-30 usage is xxx KWh, charge is xxx CNY.
-2024-06-06 16:01:59  [INFO    ] ---- Get daily power consumption for xxxxxxx successfully, , 2024-06-05 usage is xxx kwh.
-........
-2024-12-25 13:43:25  [INFO    ] ---- Check the electricity bill balance. When the balance is less than 100.0 CNY, the notification will be sent = True
-2024-12-25 13:43:25  [INFO    ] ---- Homeassistant sensor sensor.electricity_charge_balance_xxxx state updated: 102.3 CNY
-2024-12-25 13:43:25  [INFO    ] ---- Homeassistant sensor sensor.last_electricity_usage_xxxx state updated: 6.56 kWh
-2024-12-25 13:43:25  [INFO    ] ---- Homeassistant sensor sensor.yearly_electricity_usage_xxxx state updated: 1691 kWh
-2024-12-25 13:43:25  [INFO    ] ---- Homeassistant sensor sensor.yearly_electricity_charge_xxxx state updated: 758.57 CNY
-2024-12-25 13:43:25  [INFO    ] ---- Homeassistant sensor sensor.month_electricity_usage_xxxx state updated: 169 kWh
-2024-12-25 13:43:25  [INFO    ] ---- Homeassistant sensor sensor.month_electricity_charge_xxxx state updated: 75.81 CNY
-2024-12-25 13:43:25  [INFO    ] ---- User xxxxxxx state-refresh task run successfully!
-```
+   ```bash
+   docker exec sgcc_electricity python3 /app/sgcc_session.py
+   docker logs -f --tail 10 sgcc_electricity
+   ```
 
-**sensor.electricity_charge_balance_xxxx 为余额传感器**
+2. 等待日志出现「请用网上国网 App 扫码并确认登录」。按 Ctrl+C 退出日志查看，再将二维码复制到仅自己可访问的目录。
 
-5. 配置configuration.yaml文件, 将下面中的_xxxx 替换为自己log中的_xxxx后缀。
-6. 由于是API方式传递传感器数据，所以要想重启ha实体ID可用，必须配置如下
+   ```bash
+   qr_dir=$(mktemp -d)
+   docker cp sgcc_electricity:/data/sgcc_session/login.png "$qr_dir/login.png"
+   echo "$qr_dir/login.png"
+   ```
+
+3. 打开输出路径中的图片，用网上国网 App 扫码并确认登录，随后删除本地副本。服务最多等待 180 秒，官网二维码可能提前过期。容器内的图片会在跳转或超时后删除。
+
+   ```bash
+   rm "$qr_dir/login.png"
+   rmdir "$qr_dir"
+   ```
+
+4. 扫码成功后立即抓取数据，后续任务复用同一个浏览器。容器重启后会尝试恢复会话。如果二维码已过期，请等本次等待结束再重新执行第 1 步。若官网要求安全验证，请先按官网提示操作。
+
+**保护登录凭据**：`/data/sgcc_session/state.json` 含登录会话。不要公开二维码、会话文件、缓存、完整日志或 `.env`。更换账号前，请停止服务并移走原数据目录里的 `sgcc_session/` 和 `sgcc_cache.json`，避免重发旧账号数据。
+
+### 确认 HA 收到数据
+
+运行 `docker logs --tail 60 sgcc_electricity`，核对「获取到 … 个户号，需更新 … 个」和「最近用电」的日期。官网缺失的日用电量（如 `-`）会跳过，最近有效日期可能早于昨天。
+
+在 HA 的「开发者工具 → 状态」中搜索 `sensor.last_electricity_usage_xxxx`、`sensor.month_electricity_usage_xxxx` 和 `sensor.yearly_electricity_usage_xxxx`。将 `xxxx` 替换为用电户号的末四位。月度数据取最新一期账单。
+
+如需配置模板传感器，可参考下面的 `configuration.yaml` 示例，替换所有 `_xxxx` 后缀。
 
 ```yaml
 template:
@@ -447,18 +364,14 @@ template:
 
 <img src="assets/restart.jpg" alt="restart.jpg" style="zoom: 50%;" />
 
-6. 更新容器及其代码（需要更新才需要）
+### 更新镜像
 
 ```bash
-docker-compose down # 删除容器
-docker-compose pull # 更新镜像
-git pull --tags origin master:master	#更新代码，代码不在容器中，所以要手动更新
-docker-compose up -d # 重新运行
-#如果git 拉取失败可以执行如下命令，重新拉取
-git fetch --all
-git reset --hard origin/master
-git pull
+docker compose pull
+docker compose up -d
 ```
+
+更新镜像会重建容器。扫码模式下请检查下一次抓取日志，确认会话仍然有效。
 
 ## 4）ha内数据展示
 
@@ -557,7 +470,7 @@ cards:
 
 - 增加近30天每日电量写入数据库（默认mongodb），其他数据库请自行配置。
   - 添加配置默认增加近 7 天每日电量写入数据, 可修改为 30 天, 因为国网目前[「要签约智能交费才能看到30天的数据，不然就只能看到7天的」](https://github.com/ARC-MX/sgcc_electricity_new/issues/11#issuecomment-2158973048)。【注意：开通智能缴费后电费可能从「后付费」变为「预付费」，也就是「欠费即停电」，习惯了每月定时按账单缴费的需要注意，谨防停电风险】
-- 将间歇执行设置为定时执行: JOB_START_TIME，24小时制，例如"07:00”则为每天早上7点执行，第一次启动程序立即执行一次, 每12小时执行一次
+- 将间歇执行设置为定时执行: JOB_START_TIME，24小时制，例如"07:00”则为每天早上7点执行，启动时优先恢复当天缓存，每 12 小时执行一次
 - 给last_daily_usage增加present_date，用来确定更新的是哪一天的电量。一般查询的日期会晚一到两天。
 - 对configuration.yaml中自定义实体部分修改。
 
@@ -580,7 +493,7 @@ cards:
 - [X] 添加Homeassistant Add-on安装方式，在此感谢[Ami8834671](https://github.com/Ami8834671), [DuanXDong](https://github.com/DuanXDong)等小伙伴的idea和贡献
 - [X] 添加大模型（LLM）验证码识别方案（硅基流动 Qwen）
 - [X] 添加 CloakBrowser 反检测浏览器支持
-- [X] 添加 Cookie 持久化机制（data/sgcc_cookies.json）
+- [X] 扫码模式保存国网会话（Docker 中为 `/data/sgcc_session/state.json`）
 - [X] 添加 DEBUG_MODE 短信登录 + 文字顺序验证码 LLM 识别
 - [X] 数据获取优先 Vue 状态注入，DOM 解析兜底
 - [X] 分时电量传感器优先账单数据

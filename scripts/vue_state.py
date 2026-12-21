@@ -119,7 +119,7 @@ def normalize_usage(components: list[dict[str, Any]]) -> dict[str, Any]:
             "end": _first_data_value(components, "end"),
         },
         "months": [_normalize_usage_month(row) for row in month_rows if isinstance(row, dict)],
-        "daily": [_normalize_daily_row(row) for row in daily_rows if isinstance(row, dict) and _normalize_daily_row(row)],
+        "daily": [day for row in daily_rows if isinstance(row, dict) and (day := _normalize_daily_row(row))],
         "raw": power_data,
     }
 
@@ -178,7 +178,9 @@ def _normalize_daily_row(row: dict[str, Any]) -> Optional[dict[str, Any]]:
     date = str(row.get("day") or "").strip()
     if not date:
         return None
-    total = _safe_float(row.get("dayElePq"), default=0.0)
+    total = _safe_float(row.get("dayElePq"))
+    if total is None:
+        return None
     return {
         "date": date,
         "total_usage": total,

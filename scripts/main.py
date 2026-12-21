@@ -13,6 +13,7 @@ from sensor_updator import SensorUpdator
 from datetime import datetime,timedelta
 from const import *
 from data_fetcher import DataFetcher
+from sgcc_session import FetchStopped, session_dir
 
 def main():
     global RETRY_TIMES_LIMIT
@@ -37,9 +38,7 @@ def main():
 
     try:
         PHONE_NUMBER = os.getenv("PHONE_NUMBER")
-        logging.info(f"读取环境变量 PHONE_NUMBER : {PHONE_NUMBER}")
         PASSWORD = os.getenv("PASSWORD")
-        HASS_URL = os.getenv("HASS_URL")
         JOB_START_TIME = os.getenv("JOB_START_TIME","07:00" ).strip('"').strip("'")
         LOG_LEVEL = os.getenv("LOG_LEVEL","INFO")
         VERSION = os.getenv("VERSION")
@@ -64,7 +63,7 @@ def main():
     # 生成随机延迟时间（-10分钟到+10分钟）
     random_delay_minutes = random.randint(-10, 10)
     parsed_time = datetime.strptime(JOB_START_TIME, "%H:%M") + timedelta(minutes=random_delay_minutes)
-    logging.info(f"当前登录用户名为 {PHONE_NUMBER}，Home Assistant 地址为 {HASS_URL}，程序将每天在 {parsed_time.strftime('%H:%M')} 执行。")
+    logging.info(f"程序将每天在 {parsed_time.strftime('%H:%M')} 执行。")
 
     # 添加随机延迟
     next_run_time = parsed_time + timedelta(hours=12)
@@ -75,7 +74,10 @@ def main():
 
     # 重发缓存到 HA 的间隔（分钟），默认 60 分钟，用于防止 HA 重启后数据丢失
     CACHE_REPUBLISH_INTERVAL = int(os.getenv("CACHE_REPUBLISH_INTERVAL", "60"))
-    schedule.every(CACHE_REPUBLISH_INTERVAL).minutes.do(republish_or_fetch, updator, fetcher)
+    # Cache expiry or an HA error must never trigger repeated login attempts.
+    schedule.every(CACHE_REPUBLISH_INTERVAL).minutes.do(updator.republish)
+    if fetcher.qr_mode:
+        schedule.every(2).seconds.do(check_scan_request, fetcher, session_dir() / "request")
 
     # 启动时先尝试从缓存恢复
     # 如果缓存恢复成功，则跳过本次启动时的实时抓取，避免频繁重启导致账号被封
@@ -90,23 +92,27 @@ def main():
         time.sleep(1)
 
 
-def republish_or_fetch(updator: SensorUpdator, fetcher: DataFetcher):
-    if not updator.republish():
-        logging.info("缓存数据已过期或不存在，正在从国家电网获取数据...")
-        run_task(fetcher)
+def check_scan_request(fetcher, request):
+    if request.exists():
+        request.unlink()
+        run_task(fetcher, scan=True)
 
 
-def run_task(data_fetcher: DataFetcher):
-    for retry_times in range(1, RETRY_TIMES_LIMIT + 1):
+def run_task(data_fetcher: DataFetcher, scan=False):
+    attempts = 1 if data_fetcher.qr_mode else RETRY_TIMES_LIMIT
+    for retry_times in range(1, attempts + 1):
         try:
-            data_fetcher.fetch()
+            data_fetcher.fetch(scan=scan)
+            return
+        except FetchStopped as exc:
+            logging.warning("%s", exc)
             return
         except RuntimeError as e:
             # LLM 配置错误等不可恢复错误，立即退出
             logging.error(f"致命错误，程序退出: {e}")
             sys.exit(1)
         except Exception as e:
-            logging.error(f"状态刷新任务失败，原因是 [{e}]，还剩 {RETRY_TIMES_LIMIT - retry_times} 次重试机会。")
+            logging.error(f"状态刷新任务失败，原因是 [{e}]，还剩 {attempts - retry_times} 次重试机会。")
             continue
 
 def logger_init(level: str):
