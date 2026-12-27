@@ -81,7 +81,9 @@ def main():
 
     # 启动时先尝试从缓存恢复
     # 如果缓存恢复成功，则跳过本次启动时的实时抓取，避免频繁重启导致账号被封
-    if not updator.republish():
+    if fetcher.qr_mode and (session_dir() / "request").exists():
+        check_scan_request(fetcher, session_dir() / "request")
+    elif not updator.republish():
         logging.info("未找到有效缓存，正在从国家电网获取数据...")
         run_task(fetcher)
     else:
@@ -93,9 +95,14 @@ def main():
 
 
 def check_scan_request(fetcher, request):
+    refresh = request.with_name("fetch")
     if request.exists():
         request.unlink()
+        refresh.unlink(missing_ok=True)
         run_task(fetcher, scan=True)
+    elif refresh.exists():
+        refresh.unlink()
+        run_task(fetcher)
 
 
 def run_task(data_fetcher: DataFetcher, scan=False):

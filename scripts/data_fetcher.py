@@ -905,27 +905,33 @@ class DataFetcher:
 
     def fetch(self, scan=False):
         if self.qr_mode:
-            # Keep the authenticated tab alive between scheduled jobs. Some
-            # sessions require another verification in a new browser.
+            # Keep the authenticated tab alive between scheduled jobs. Persist
+            # the browser profile on disk so cookies/IndexedDB/cache survive restarts.
             try:
                 if scan or not getattr(self, "_page", None) or self._page.is_closed():
                     self._close_browser()
                     self._pw = sync_playwright().start()
-                    self._browser = self._pw.chromium.launch()
-                    self._page = (sgcc_session.login(self._browser) if scan
-                                  else sgcc_session.restore_session(self._browser))
+                    self._context = sgcc_session.launch_context(self._pw)
+                    self._owns_persistent_context = True
+                    self._browser = self._context.browser
+                    self._page = (sgcc_session.login(self._context) if scan
+                                  else sgcc_session.restore_session(self._context))
                     if scan:
                         # The redirected page has confirmed the login. Preserve it
                         # even if the first balance query or another account fails.
                         sgcc_session.save_session(self._page)
                 self._fetch_accounts()
                 sgcc_session.save_session(self._page)
+            except sgcc_session.VerificationRequired:
+                # Never reload a pending challenge or overwrite the saved session.
+                raise
             except sgcc_session.LoginRequired:
                 self._close_browser()
                 raise
             except Exception:
                 page = getattr(self, "_page", None)
-                if not page or page.is_closed() or not self._browser.is_connected():
+                browser = getattr(self, "_browser", None)
+                if not page or page.is_closed() or (browser is not None and not browser.is_connected()):
                     self._close_browser()
                 raise
             return
@@ -945,17 +951,26 @@ class DataFetcher:
 
     def _close_browser(self):
         try:
-            if getattr(self, "_browser", None):
+            if getattr(self, "_owns_persistent_context", False) and getattr(self, "_context", None):
+                self._context.close()
+            elif getattr(self, "_browser", None):
                 self._browser.close()
         finally:
-            self._browser = self._page = None
+            self._owns_persistent_context = False
+            self._context = self._browser = self._page = None
             if getattr(self, "_pw", None):
                 self._pw.stop()
                 self._pw = None
 
+    def _open_view(self, url):
+        if getattr(self, "qr_mode", False):
+            sgcc_session.open_view(self._page, url)
+        else:
+            self._page.goto(url, wait_until="domcontentloaded")
+
     def _fetch_accounts(self):
         updator = SensorUpdator()
-        self._page.goto(BALANCE_URL, wait_until="domcontentloaded")
+        self._open_view(BALANCE_URL)
         user_ids = account_state(self._page)["ids"]
         active = [uid for uid in user_ids if uid not in self.IGNORE_USER_ID]
         logging.info("获取到 %d 个户号，需更新 %d 个", len(user_ids), len(active))
@@ -963,7 +978,7 @@ class DataFetcher:
         for index, user_id in enumerate(active):
             try:
                 if index:
-                    self._page.goto(BALANCE_URL, wait_until="domcontentloaded")
+                    self._open_view(BALANCE_URL)
                 switched = select_account(self._page, user_id)
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
                 account_state(self._page, expected=user_id)
@@ -1023,7 +1038,7 @@ class DataFetcher:
             logging.info(f"[{user_id}] 用户名: {user_name}")
 
         logging.info(f"[{user_id}] 正在切换到用电量页面...")
-        self._page.goto(ELECTRIC_USAGE_URL, wait_until="domcontentloaded")
+        self._open_view(ELECTRIC_USAGE_URL)
         components, usage_info = self._usage_snapshot(user_id)
         logging.info(f"[{user_id}] Vue state 提取成功: 年度={usage_info.get('year')}, "
                      f"月度={len(usage_info['months'])}条, 日数据={len(usage_info['daily'])}条")

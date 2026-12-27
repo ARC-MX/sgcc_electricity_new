@@ -65,6 +65,53 @@ class AccountsTest(unittest.TestCase):
             </script>
         """)
 
+    def test_pending_verification_blocks_navigation_and_cached_account(self):
+        # Hidden or non-modal text on a logged-in page must not false-positive.
+        self.page.evaluate("""() => {
+            document.body.insertAdjacentHTML('beforeend',
+                '<div class="el-dialog__wrapper" style="display:none">安全验证</div>'
+                + '<div style="opacity:0">安全验证</div>'
+                + '<a href="#sec">安全验证</a>');
+        }""")
+        self.assertEqual(account_state(self.page)["current"], FIRST)
+        # A visible verification modal must block immediately.
+        self.page.evaluate(
+            "document.body.insertAdjacentHTML('beforeend', '<div class=\"el-dialog__wrapper\">安全验证</div>')")
+        with self.assertRaises(sgcc_session.VerificationRequired):
+            account_state(self.page)
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher.qr_mode = True
+        fetcher._page = self.page
+        fetcher._browser = Mock()
+        with patch.object(sgcc_session, "save_session") as save:
+            fetcher._fetch_accounts = lambda: account_state(self.page)
+            with self.assertRaises(sgcc_session.VerificationRequired):
+                fetcher.fetch()
+            save.assert_not_called()
+            fetcher._browser.close.assert_not_called()
+
+    def test_inside_navigation_waits_for_old_selector_to_unmount(self):
+        self.page.route("https://www.95598.cn/**", lambda route: route.fulfill(
+            content_type="text/html", body='<div id="app"><div class="houseNum">old</div></div>'))
+        self.page.goto(sgcc_session.ELECTRIC_USAGE_URL)
+        self.page.evaluate("""() => {
+            document.querySelector('#app').__vue__ = {$router: {
+                currentRoute: {},
+                resolve: path => ({route: {matched:[{}]}, href:'/osgweb'+path}),
+                push: path => {
+                    history.pushState({}, '', '/osgweb'+path);
+                    setTimeout(()=>document.querySelector('.houseNum').remove(), 100);
+                }
+            }};
+        }""")
+        sgcc_session.open_view(self.page, sgcc_session.BALANCE_URL)
+        self.assertEqual(self.page.url, sgcc_session.BALANCE_URL)
+        self.assertFalse(self.page.query_selector(".houseNum"))
+        self.page.set_content("<div>安全验证</div>")
+        with self.assertRaises(sgcc_session.VerificationRequired):
+            sgcc_session.open_view(self.page, sgcc_session.ELECTRIC_USAGE_URL)
+        self.assertEqual(self.page.url, sgcc_session.BALANCE_URL)
+
     def test_select_by_value_not_order_or_label(self):
         self.assertEqual(account_state(self.page), {"current": FIRST, "ids": [SECOND, FIRST]})
         select_account(self.page, SECOND)
@@ -310,16 +357,71 @@ class FetchTest(unittest.TestCase):
         page = Mock()
         page.is_closed.return_value = False
         fetcher._fetch_accounts = Mock(side_effect=[FetchStopped("部分抓取失败"), None])
-        with patch("data_fetcher.sync_playwright") as pw, \
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(sgcc_session, "get_data_dir", return_value=tmp), \
+                patch("data_fetcher.sync_playwright") as pw, \
                 patch.object(sgcc_session, "login", return_value=page) as login, \
                 patch.object(sgcc_session, "save_session") as save:
             with self.assertRaises(FetchStopped):
                 fetcher.fetch(scan=True)
             save.assert_called_once_with(page)
             fetcher._browser.close.assert_not_called()
+            fetcher._context.close.assert_not_called()
             fetcher.fetch()
             login.assert_called_once()
             pw.assert_called_once()
+
+    def test_persistent_profile_launch_and_stale_lock_cleanup(self):
+        pw = Mock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(sgcc_session, "get_data_dir", return_value=tmp), \
+                patch.dict(os.environ, QR_HEADLESS="false"):
+            profile = Path(tmp) / "sgcc_session" / "profile"
+            profile.mkdir(parents=True)
+            lock = profile / "SingletonLock"
+            lock.symlink_to("old-host-999")
+            sgcc_session.launch_context(pw)
+            self.assertFalse(lock.exists() or lock.is_symlink())
+            self.assertEqual(profile.stat().st_mode & 0o777, 0o700)
+            kwargs = pw.chromium.launch_persistent_context.call_args.kwargs
+            self.assertEqual(kwargs["user_data_dir"], str(profile))
+            self.assertFalse(kwargs["headless"])
+            self.assertEqual(kwargs["locale"], "zh-CN")
+            self.assertEqual(kwargs["timezone_id"], "Asia/Shanghai")
+            self.assertIn("--lang=zh-CN", kwargs["args"])
+
+    def test_restore_session_seeds_cookies_and_storage(self):
+        context = Mock()
+        context.cookies.return_value = []
+        page = Mock()
+        context.pages = [page]
+        saved = {
+            "storage": {
+                "cookies": [{"name": "acw_tc", "value": "1", "domain": "www.95598.cn", "path": "/"}],
+                "origins": [{"origin": sgcc_session.ORIGIN,
+                             "localStorage": [{"name": "token", "value": "ls-val"}]}],
+            },
+            "session": {"accessToken": "ss-val"},
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sgcc_session, "get_data_dir", return_value=tmp):
+            sdir = Path(tmp) / "sgcc_session"
+            sdir.mkdir(mode=0o700)
+            (sdir / "state.json").write_text(json.dumps(saved))
+            returned = sgcc_session.restore_session(context)
+            self.assertIs(returned, page)
+            context.add_cookies.assert_called_once_with(saved["storage"]["cookies"])
+            script = page.add_init_script.call_args.args[0]
+            self.assertIn("ls-val", script)
+            self.assertIn("ss-val", script)
+
+    def test_refresh_without_login(self):
+        fetcher = Mock(qr_mode=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            request.with_name("fetch").touch()
+            main.check_scan_request(fetcher, request)
+            main.check_scan_request(fetcher, request)
+            fetcher.fetch.assert_called_once_with(scan=False)
 
     def test_expired_qr_session_is_closed(self):
         fetcher = DataFetcher.__new__(DataFetcher)

@@ -4,17 +4,19 @@ import time
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 import vue_state
-from sgcc_session import FetchStopped, LoginRequired
+from sgcc_session import FetchStopped, VISIBLE_PROMPT_FN, check_prompt
 
 
 # The option label can be a customer name. Element UI exposes the actual
 # account number as option.value and the selected number as select.value.
 # Restrict the lookup to the household selector, never the billing year.
-ACCOUNT_STATE = r"""(expected) => {
+ACCOUNT_STATE = f"""(expected) => {{
+    if (({VISIBLE_PROMPT_FN})().blocked ||
+        location.pathname === '/osgweb/login') return {{prompt: true}};
     const root = document.querySelector('.houseNum');
     const select = root?.querySelector('.el-select');
     const vm = select?.__vue__;
-    const number = value => String(value ?? '').match(/(?:^|\D)(\d{13})(?!\d)/)?.[1];
+    const number = value => String(value ?? '').match(/(?:^|\\D)(\\d{{13}})(?!\\d)/)?.[1];
     const ids = (vm?.options || []).filter(o => !o.disabled && !o.groupDisabled)
         .map(o => number(o.value) || number(o.label)).filter(Boolean);
     const label = [...(root?.querySelectorAll('li') || [])]
@@ -28,23 +30,23 @@ ACCOUNT_STATE = r"""(expected) => {
     // Only pages without a selector may fall back to the single visible ID.
     if (select && (vm?.loading || !ids.includes(current))) return false;
     const rows = root.parentElement?.__vue__?.dataLists;
-    if (Array.isArray(rows) && rows.some(row => {
+    if (Array.isArray(rows) && rows.some(row => {{
         const id = number(row?.consNo_dst);
         return id && !row.disabled && !vm?.options?.some(o => number(o.value) === id);
-    })) return false;
-    return {current, ids: [...new Set(ids.length ? ids : [current])]};
-}"""
+    }})) return false;
+    return {{current, ids: [...new Set(ids.length ? ids : [current])]}};
+}}"""
 
 
 def account_state(page, expected=None, timeout=30000):
     try:
-        return page.wait_for_function(ACCOUNT_STATE, arg=expected, timeout=timeout).json_value()
+        state = page.wait_for_function(ACCOUNT_STATE, arg=expected, timeout=timeout).json_value()
+        if state.get("prompt"):
+            check_prompt(page)
+            raise FetchStopped("国网登录状态发生变化，暂停抓取")
+        return state
     except PlaywrightTimeout as exc:
-        body = page.locator("body").inner_text(timeout=3000)
-        if "安全验证" in body or "RK001" in body:
-            raise LoginRequired("国网要求安全验证，暂停本轮抓取，请在官网完成验证") from exc
-        if "/osgweb/login" in page.url:
-            raise LoginRequired("国网登录失效，扫码模式请运行 python3 sgcc_session.py") from exc
+        check_prompt(page)
         raise FetchStopped("未能确认当前用电户号，已停止本轮抓取") from exc
 
 
