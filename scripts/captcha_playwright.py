@@ -46,6 +46,78 @@ _WIDGET_SELECTORS = [
     "#tCaptchaDyContent",
 ]
 
+# 捕获登录/验证码接口的明文响应事件，供离线流程判断验证码挑战与登录结果。
+LOGIN_AUTH_EVENT_HOOK_INIT_JS = r"""
+(() => {
+  if (window.__sgccLoginCaptchaHookInstalled) return;
+  window.__sgccLoginCaptchaHookInstalled = true;
+  window.__sgccAuthSeq = 0;
+  window.__sgccAuthEvents = [];
+  const origParse = JSON.parse;
+  JSON.parse = function(s, rev) {
+    const r = origParse.apply(this, arguments);
+    try {
+      if (r && typeof r === 'object' && !Array.isArray(r)) {
+        const data = (r.data && typeof r.data === 'object') ? r.data : {};
+        const srvrt = (data.srvrt && typeof data.srvrt === 'object') ? data.srvrt :
+                      ((r.srvrt && typeof r.srvrt === 'object') ? r.srvrt : {});
+        const biz = (data.bizrt && typeof data.bizrt === 'object') ? data.bizrt : {};
+        const code = r.code !== undefined ? String(r.code) : '';
+        const hasBizToken = !!(biz.token || biz.rsi);
+        if (code.indexOf('RK') === 0 || code === '11401' ||
+            srvrt.resultCode !== undefined || hasBizToken) {
+          window.__sgccAuthEvents.push({
+            seq: ++window.__sgccAuthSeq,
+            type: hasBizToken ? 'token' : 'code',
+            code: code.slice(0, 40),
+            srvrtCode: srvrt.resultCode !== undefined ? String(srvrt.resultCode).slice(0, 40) : '',
+            message: String(srvrt.resultMessage || r.message || '').slice(0, 200)
+          });
+          if (window.__sgccAuthEvents.length > 40) window.__sgccAuthEvents.shift();
+        }
+      }
+    } catch (e) {}
+    return r;
+  };
+})();
+"""
+
+
+def is_login_captcha_visible(page: Page) -> bool:
+    """Return True when the click-img captcha widget is actually on screen."""
+    try:
+        return bool(page.evaluate("""() => {
+            const sels = ['.tencent-captcha-dy__warp', '#tCaptchaDyContent'];
+            for (const sel of sels) {
+                for (const el of document.querySelectorAll(sel)) {
+                    const s = getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 100 && r.height >= 100 && r.top > -500 && r.left > -500 &&
+                        r.bottom > 0 && r.right > 0) return true;
+                }
+            }
+            return false;
+        }"""))
+    except Exception:
+        return False
+
+
+def get_login_auth_event_seq(page: Page) -> int:
+    """Return the monotonically increasing auth event counter."""
+    try:
+        return int(page.evaluate("() => window.__sgccAuthSeq || 0") or 0)
+    except Exception:
+        return 0
+
+
+def get_login_auth_events(page: Page) -> List[dict]:
+    """Read decrypted login/captcha result events captured from JSON.parse."""
+    try:
+        return page.evaluate("() => window.__sgccAuthEvents || []") or []
+    except Exception:
+        return []
+
 
 def solve_captcha_in_browser(page: Page,
                              timeout: int = 15,

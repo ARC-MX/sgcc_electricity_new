@@ -113,6 +113,10 @@ class SensorUpdator:
             logging.error(f"加载缓存文件失败 {abs_cache_file}: {e}")
             return False
 
+        ignored = {uid.strip() for uid in os.getenv("IGNORE_USER_ID", "").split(",")}
+        data = {uid: values for uid, values in data.items() if uid not in ignored}
+        if not data:
+            return False
         # 检查缓存数据的日期是否与当前日期一致
         today_str = datetime.now().strftime("%Y-%m-%d")
         for user_id, values in data.items():
@@ -317,6 +321,7 @@ class SensorUpdator:
             daily_rows = tou_data.get("daily", [])
             if daily_rows:
                 current_month_prefix = current_date.strftime("%Y-%m")
+                last_reset = current_month_prefix
                 tou_values = {
                     "valley_usage": sum(r.get("valley_usage", 0) or 0 for r in daily_rows if str(r.get("date", "")[:7]) == current_month_prefix),
                     "flat_usage": sum(r.get("flat_usage", 0) or 0 for r in daily_rows if str(r.get("date", "")[:7]) == current_month_prefix),

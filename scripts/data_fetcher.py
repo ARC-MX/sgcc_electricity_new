@@ -16,13 +16,18 @@ from typing import Optional, Tuple
 
 from const import *
 
-# Cookie 持久化文件路径（已禁用）
-_COOKIE_FILE = os.path.join(get_data_dir(), "sgcc_cookies.json")
-
 import numpy as np
-from captcha_playwright import solve_captcha_in_browser
+from captcha_playwright import (
+    solve_captcha_in_browser,
+    LOGIN_AUTH_EVENT_HOOK_INIT_JS,
+    get_login_auth_event_seq,
+    get_login_auth_events,
+    is_login_captcha_visible,
+)
 from captcha_text_sequence import solve_text_sequence_captcha
 import vue_state
+from page_guard import FetchStopped, LoginRequired, is_login_url
+from accounts import RangeUnavailable, account_state, select_account, wait_for_usage
 
 # CloakBrowser: C++ 源码级隐身 Chromium，Playwright 的 drop-in 替代
 # 延迟导入，避免 DEBUG_MODE 下无意义的联网更新检查
@@ -52,7 +57,7 @@ class DataFetcher:
         self.RETRY_TIMES_LIMIT = int(os.getenv("RETRY_TIMES_LIMIT", 5))
         self.LOGIN_EXPECTED_TIME = int(os.getenv("LOGIN_EXPECTED_TIME", 10))
         self.RETRY_WAIT_TIME_OFFSET_UNIT = int(os.getenv("RETRY_WAIT_TIME_OFFSET_UNIT", 10))
-        self.IGNORE_USER_ID = os.getenv("IGNORE_USER_ID", "xxxxx,xxxxx").split(",")
+        self.IGNORE_USER_ID = {uid.strip() for uid in os.getenv("IGNORE_USER_ID", "").split(",")}
         self._user_name_map = {}
         raw_names = os.getenv("USER_NAMES", "")
         if raw_names:
@@ -478,8 +483,6 @@ class DataFetcher:
             self._page.set_default_timeout(self.DRIVER_IMPLICITY_WAIT_TIME * 1000)
             mode_label = "CloakBrowser" if cloak_mode else "standard"
             logging.info(f"Browser ready ({mode_label} + stealth)")
-            # 非 CDP 模式：尝试加载已保存的 Cookie（已禁用）
-            # self._load_cookies(self._context)
         return (self._browser, self._context, self._page)
 
     @staticmethod
@@ -568,6 +571,7 @@ class DataFetcher:
     def _login(self, page, phone_code=False):
         # 设置 RK001 网络响应拦截器 — 在 API 层面捕获风控
         self._rk001_detected = False
+        self._login_attempted = False
 
         def _on_response(response):
             try:
@@ -576,14 +580,14 @@ class DataFetcher:
                 is_api = any(kw in url for kw in [
                     "/api/login", "/user/login", "/oauth/login",
                     "/login.action", "/doLogin", "/auth/login",
-                    "riskControl", "risk_control"
+                    "/c44/f06", "riskControl", "risk_control"
                 ])
                 if is_api:
                     try:
                         ct = response.headers.get("content-type", "")
                         if "json" in ct:
                             body = response.text()
-                            logging.info(f"[网络] 登录API响应: url={url[:100]}, status={response.status}, body={body[:300]}")
+                            logging.debug("登录 API 响应状态 %s", response.status)
                             if "RK001" in body:
                                 self._rk001_detected = True
                                 logging.error("[RK001拦截] 登录API返回风控码")
@@ -599,6 +603,8 @@ class DataFetcher:
                 pass
 
         page.on("response", _on_response)
+        # Hook 必须在页面脚本运行前注册，确保登录响应事件能被捕获
+        page.add_init_script(LOGIN_AUTH_EVENT_HOOK_INIT_JS)
         try:
 
             # 打开登录页 — 让页面完整加载所有资源（背景图、验证码脚本、登录表单等）
@@ -612,7 +618,6 @@ class DataFetcher:
             except Exception as e:
                 logging.error(f"登录页面加载失败: {LOGIN_URL}")
                 logging.error(f"异常信息: {e}")
-                page.remove_listener("response", _on_response)
                 return False
 
             logging.info(f"打开登录页面: {LOGIN_URL}。\r")
@@ -623,7 +628,6 @@ class DataFetcher:
             # 页面加载完成后，先检查是否已触发 RK001
             if self._rk001_detected or self._is_rk001_blocked(page):
                 logging.error("页面加载阶段即检测到 RK001，中止本轮登录以保护账号。")
-                page.remove_listener("response", _on_response)
                 return False
 
             # 模拟真实用户：等待 loading 消失后短暂观察页面
@@ -652,7 +656,6 @@ class DataFetcher:
             # 同意选项后再次检查 RK001
             if self._rk001_detected or self._is_rk001_blocked(page):
                 logging.error("同意选项后检测到 RK001，中止登录。")
-                page.remove_listener("response", _on_response)
                 return False
 
             if phone_code:
@@ -660,7 +663,7 @@ class DataFetcher:
                 self._click_button(page, "xpath=" + '//*[@id="login_box"]/div[1]/div[1]/div[3]/span')
                 els = page.query_selector_all('.el-input__inner')
                 els[2].fill(self._username)
-                logging.info(f"已输入用户名: {self._username}\r")
+                logging.info("已输入用户名")
 
                 # ── 步骤1：点击「发送验证码」──
                 self._click_button(page, "xpath=" + '//*[@id="login_box"]/div[2]/div[2]/form/div[1]/div[2]/div[2]/div/a')
@@ -679,7 +682,6 @@ class DataFetcher:
                     if code is None:  # 用户点取消
                         root.destroy()
                         logging.error("未输入验证码，登录取消")
-                        page.remove_listener("response", _on_response)
                         return False
                     code = code.strip()
                     if len(code) == 6 and code.isdigit():
@@ -687,10 +689,11 @@ class DataFetcher:
                     messagebox.showwarning("格式错误", f"验证码必须为6位数字，当前输入 {len(code)} 位", parent=root)
                 root.destroy()
                 els[3].fill(code)
-                logging.info(f"已输入验证码: {code}。\r")
+                logging.info("已输入验证码")
 
                 # ── 步骤3：点击登录按钮 ──
                 self._random_delay(0.5, 1.5)
+                self._login_attempted = True
                 self._click_button(page, "xpath=" + '//*[@id="login_box"]/div[2]/div[2]/form/div[2]/div/button/span')
                 time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT * 2)
                 logging.info("已点击登录按钮。\r")
@@ -704,10 +707,8 @@ class DataFetcher:
                     logging.info("验证码已通过，等待页面跳转...")
                     for _ in range(5):
                         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                        if page.url != LOGIN_URL:
-                            logging.info("短信验证码登录成功。\r")
-                            page.remove_listener("response", _on_response)
-                            return True
+                        if not is_login_url(page.url):
+                            return self._finish_login(page, "短信验证码登录成功。\r")
                     error = self._get_error_message(page, "//div[@class='errmsg-tip']//span")
                     if error:
                         logging.info(f"验证码通过但登录失败: [{error}]\r")
@@ -721,7 +722,6 @@ class DataFetcher:
                 else:
                     logging.error("文字顺序验证码识别失败。")
 
-                page.remove_listener("response", _on_response)
                 return False
             elif self._password is not None and len(self._password) > 0:
                 els = page.query_selector_all('.el-input__inner')
@@ -730,7 +730,7 @@ class DataFetcher:
                 els[0].click()
                 self._random_delay(0.3, 0.8)
                 els[0].fill(self._username)
-                logging.info(f"已输入用户名: {self._username}\r")
+                logging.info("已输入用户名")
                 self._random_delay(0.5, 1.2)
                 els[1].click()
                 self._random_delay(0.3, 0.8)
@@ -738,104 +738,48 @@ class DataFetcher:
                 logging.info("已输入密码。\r")
                 # 输入完成后短暂停顿再点击登录
                 self._random_delay(1.0, 2.5)
+                event_start = get_login_auth_event_seq(page)
+                self._login_attempted = True
                 self._click_button(page, '.el-button.el-button--primary')
-                self._random_delay(2.0, 4.0)
                 logging.info("已点击登录按钮。\r")
 
-                # 登录按钮点击后：先检查网络拦截，再检查页面内容
-                if self._rk001_detected:
-                    logging.error("[RK001] 网络拦截器检测到风控，立即中止，不尝试验证码。")
-                    page.remove_listener("response", _on_response)
+                state, detail = self._wait_for_login_outcome(
+                    page, timeout=20, expect_challenge=True, event_start=event_start)
+                if state == "success":
+                    return self._finish_login(page, "无需验证码登录成功。\r")
+                if state == "rk001":
+                    logging.error("[RK001] 登录风控拦截，立即中止，不尝试验证码。")
                     return False
-                if self._is_rk001_blocked(page):
-                    logging.error("[RK001] 页面内容检测到风控码，立即中止。")
-                    page.remove_listener("response", _on_response)
+                if state == "error":
+                    logging.info(f"登录失败: [{detail}]\r")
                     return False
-
-                if page.url != LOGIN_URL:
-                    logging.info("无需验证码登录成功 (已被重定向)。\r")
-                    page.remove_listener("response", _on_response)
-                    # self._save_cookies(page)
-                    return True
-
-                # 再次确认网络层没有 RK001
-                if self._rk001_detected:
-                    logging.error("[RK001] 验证码前网络拦截器检测到风控，跳过验证码。")
-                    page.remove_listener("response", _on_response)
+                if state != "challenge":
+                    logging.error("点击登录后未收到验证码挑战。")
                     return False
 
-                captcha_passed = solve_captcha_in_browser(page, max_retries=self.RETRY_TIMES_LIMIT)
+                logging.info("已收到验证码挑战，开始处理验证码...")
+                captcha_passed = solve_captcha_in_browser(
+                    page, max_retries=min(self.RETRY_TIMES_LIMIT, 2))
                 if captcha_passed:
                     logging.info("验证码已通过，等待页面跳转...")
-                    # 等待更长时间让登录 API 完成
                     for wait_i in range(5):
                         time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                        if page.url != LOGIN_URL:
-                            logging.info("通过点击验证码登录成功。\r")
-                            page.remove_listener("response", _on_response)
-                            # self._save_cookies(page)
-                            return True
-                        # 每次等待时检查是否有错误提示
-                        try:
-                            diag = page.evaluate("""() => {
-                                var info = {errors: [], visible: []};
-                                // 收集所有可见的错误消息
-                                var errSels = ['.errmsg-tip', '.error-msg', '.el-message--error',
-                                    '.el-message__content', '.el-notification__content',
-                                    '[class*="error"]', '[class*="errmsg"]', '.msg-text'];
-                                for (var i = 0; i < errSels.length; i++) {
-                                    var els = document.querySelectorAll(errSels[i]);
-                                    for (var j = 0; j < els.length; j++) {
-                                        if (els[j].offsetParent !== null) {
-                                            var t = (els[j].textContent || '').trim();
-                                            if (t) info.errors.push(els[i] + ': ' + t);
-                                        }
-                                    }
-                                }
-                                // 检查登录按钮状态
-                                var btn = document.querySelector('.el-button.el-button--primary');
-                                if (btn) {
-                                    info.visible.push('login_btn: text="' + btn.textContent.trim() +
-                                        '" disabled=' + btn.disabled +
-                                        ' loading=' + btn.classList.contains('is-loading'));
-                                }
-                                // 检查 loading 遮罩
-                                var mask = document.querySelector('.el-loading-mask');
-                                if (mask && mask.style.display !== 'none') {
-                                    info.visible.push('loading_mask: visible');
-                                }
-                                return info;
-                            }""")
-                            if diag.get('errors'):
-                                logging.warning(f"页面错误信息: {diag['errors']}")
-                            if diag.get('visible'):
-                                logging.info(f"页面状态: {diag['visible']}")
-                        except Exception as e:
-                            logging.debug(f"诊断异常: {e}")
-                
-                    # 最终检查
-                    if page.url != LOGIN_URL:
-                        logging.info("通过点击验证码登录成功（延迟跳转）。\r")
-                        page.remove_listener("response", _on_response)
-                        # self._save_cookies(page)
-                        return True
-                    else:
+                        if not is_login_url(page.url):
+                            return self._finish_login(page, "通过点击验证码登录成功。\r")
                         error = self._get_error_message(page, "//div[@class='errmsg-tip']//span")
                         if error:
                             logging.info(f"验证码通过但登录失败: [{error}]\r")
-                        else:
-                            # 保存页面截图帮助诊断
-                            try:
-                                page.screenshot(path="/data/debug_after_captcha.png")
-                                logging.info("已保存诊断截图到 /data/debug_after_captcha.png")
-                            except Exception:
-                                pass
-                            logging.error("验证码已通过但仍停留在登录页面。")
+                            return False
+                    logging.error("验证码已通过但仍停留在登录页面。")
                 else:
                     logging.error("点击验证码识别在所有重试后均失败。")
+                return False
 
         finally:
-            page.remove_listener("response", _on_response)
+            try:
+                page.remove_listener("response", _on_response)
+            except Exception:
+                pass
 
     def _wait_for_document_ready(self, page, timeout: int = 30) -> None:
         page.wait_for_load_state("networkidle", timeout=timeout * 1000)
@@ -847,6 +791,78 @@ class DataFetcher:
             return el.inner_text() if el else None
         except Exception:
             return None
+
+    def _get_visible_login_error(self, page) -> str:
+        """Return visible login error text, or an empty string."""
+        try:
+            return page.evaluate("""() => {
+                const sels = ['.errmsg-tip', '.el-message--error .el-message__content',
+                              '.el-notification__content', '.el-form-item__error'];
+                for (const sel of sels) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        const s = getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden') continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const text = (el.innerText || el.textContent || '').trim();
+                        if (text) return text;
+                    }
+                }
+                return '';
+            }""") or ""
+        except Exception:
+            return ""
+
+    def _wait_for_login_outcome(self, page, timeout: int = 20,
+                                expect_challenge: bool = False,
+                                event_start: int = 0):
+        """Wait after clicking login and classify the server outcome.
+
+        Returns (state, detail) where state is one of:
+        success / challenge / error / rk001 / timeout.
+        """
+        deadline = time.time() + timeout
+        challenge_wait_started = None
+        while time.time() < deadline:
+            if not is_login_url(page.url):
+                return "success", ""
+            if self._is_rk001_blocked(page):
+                return "rk001", "RK001"
+
+            events = [ev for ev in get_login_auth_events(page)
+                      if int(ev.get("seq") or 0) > event_start]
+            challenge_events = []
+            for ev in events:
+                code = str(ev.get("code") or "")
+                srv_code = str(ev.get("srvrtCode") or "")
+                msg = str(ev.get("message") or "")
+                if ev.get("type") == "token":
+                    return "success", ""
+                if code == "RK001" or "RK001" in msg:
+                    return "rk001", msg or "RK001"
+                if code in ("RK1003", "RK007", "RK008"):
+                    challenge_events.append(ev)
+                elif srv_code and srv_code not in ("0000", "0"):
+                    return "error", msg or f"业务错误 {srv_code}"
+
+            if expect_challenge:
+                if is_login_captcha_visible(page):
+                    return "challenge", ""
+                if challenge_events:
+                    if challenge_wait_started is None:
+                        challenge_wait_started = time.time()
+                    elif time.time() - challenge_wait_started >= 3.0:
+                        return "challenge", ""
+            elif challenge_events:
+                return "challenge", "服务端仍要求验证码"
+
+            error = self._get_visible_login_error(page)
+            if error:
+                if "RK001" in error:
+                    return "rk001", error
+                return "error", error
+            time.sleep(0.4)
+        return "timeout", ""
 
     def _is_rk001_blocked(self, page) -> bool:
         """Check page for RK001 risk control response.
@@ -898,6 +914,7 @@ class DataFetcher:
                 return '';
             }""")
             if result:
+                self._rk001_detected = True
                 logging.error(f"[RK001] 页面可见文本中检测到风控码: {result[:80]}")
                 return True
         except Exception as e:
@@ -906,6 +923,7 @@ class DataFetcher:
             try:
                 body_text = page.text_content("body") or ""
                 if "RK001" in body_text:
+                    self._rk001_detected = True
                     logging.error("[RK001] 页面 body 文本中包含风控码")
                     return True
             except Exception:
@@ -917,177 +935,181 @@ class DataFetcher:
         delay = random.uniform(min_seconds, max_seconds)
         time.sleep(delay)
 
-    # ──────────────────────────────────────────────────────────────
-    # DEBUG_MODE 专用：文字顺序验证码
-    # 与“非 debug”的图标点击验证码（ClickCaptchaSolver：按参考图标形状/颜色
-    # 匹配）完全不同——文字顺序验证码没有参考图标，而是【顶部提示文字】指定
-    # 要按什么顺序点击哪些汉字，下方是一组打乱的汉字候选。因此这里采用
-    # “整张验证码截图 + 坐标点击”方案，且使用专门面向文字顺序任务的提示词。
-    # ──────────────────────────────────────────────────────────────
-
     def fetch(self):
         try:
             self._browser, self._context, self._page = self._setup_browser()
-        except Exception as e:
-            logging.error(f"浏览器启动/连接失败: {e}")
-            raise
-        ErrorWatcher.instance().set_page(self._page)
-        self._random_delay(1, 3)
-        updator = SensorUpdator()
-
-        # Cookie 验证已禁用，每次均走完整登录流程
-        cookie_valid = False
-        # if self._validate_cookies(self._page):
-        #     logging.info("Cookie 有效，跳过登录")
-        #     cookie_valid = True
-        # else:
-        logging.info("Cookie 功能已禁用，开始登录流程")
-
-        if not cookie_valid:
+            ErrorWatcher.instance().set_page(self._page)
+            self._random_delay(1, 3)
+            debug = os.getenv("DEBUG_MODE", "false").lower() == "true"
             try:
-                if os.getenv("DEBUG_MODE", "false").lower() == "true":
-                    if not self._login(self._page, phone_code=True):
-                        raise Exception("login failed")
-                else:
-                    if not self._login(self._page):
-                        raise Exception("login failed")
-            except Exception as e:
-                logging.error(f"Login error: {e}")
-                self._browser.close()
-                if getattr(self, '_pw', None):
-                    self._pw.stop()
+                logged_in = self._login(self._page, phone_code=debug)
+            except RuntimeError:
                 raise
-            logging.info("Logged in")
-            # 登录成功后保存 Cookie
-            # self._save_cookies(self._page)
-        # 登录后等待页面完全加载（防止导航未完成就查询 DOM）
+            except FetchStopped:
+                raise
+            except Exception as exc:
+                if self._is_rk001_blocked(self._page):
+                    raise FetchStopped("RK001，停止本轮登录，不再重试") from exc
+                if getattr(self, "_login_attempted", False):
+                    raise FetchStopped(
+                        "登录提交后发生异常，停止本轮登录，不再连续重试") from exc
+                raise
+            if not logged_in:
+                if self._is_rk001_blocked(self._page):
+                    raise FetchStopped("RK001，停止本轮登录，不再重试")
+                if getattr(self, "_login_attempted", False):
+                    raise FetchStopped("登录未成功，停止本轮登录，不再连续重试")
+                raise Exception("login failed")
+            self._fetch_accounts()
+        finally:
+            self._close_browser()
+
+    def _close_browser(self):
         try:
-            self._page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception:
-            pass
-        time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-        user_id_list = self._get_user_ids()
-        for userid_index, user_id in enumerate(user_id_list):
+            if getattr(self, "_browser", None):
+                try:
+                    self._browser.close()
+                except Exception as exc:
+                    logging.warning("关闭浏览器失败: %s", exc)
+        finally:
+            self._context = self._browser = self._page = None
+            if getattr(self, "_pw", None):
+                try:
+                    self._pw.stop()
+                except Exception as exc:
+                    logging.warning("停止 Playwright 失败: %s", exc)
+                self._pw = None
+
+    def _wait_after_login(self, page, timeout=20):
+        """Wait for the login redirect to leave the login page."""
+        deadline = time.time() + timeout
+        left_login = False
+        while time.time() < deadline:
             try:
-                self._random_delay(1, 3)
-                self._page.goto(BALANCE_URL)
-                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                self._choose_current_userid(userid_index)
-                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                if self._get_current_userid() in self.IGNORE_USER_ID:
+                if not is_login_url(page.url):
+                    left_login = True
+                    break
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(250)
+            except Exception:
+                time.sleep(0.25)
+        if not left_login:
+            logging.warning("登录响应成功但页面仍停留在登录页")
+            return False
+        try:
+            page.wait_for_timeout(1000)
+        except Exception:
+            time.sleep(1)
+        return True
+
+    def _finish_login(self, page, message):
+        if not self._wait_after_login(page):
+            return False
+        logging.info(message)
+        return True
+
+    def _open_view(self, url, expected=None):
+        last_exc = None
+        for attempt in range(1, 3):
+            try:
+                self._page.goto(url, wait_until="domcontentloaded")
+            except Exception as exc:
+                last_exc = exc
+                logging.warning("打开国网页面失败 (%s, 第 %d 次): %s", url, attempt, exc)
+                if attempt == 1:
+                    time.sleep(1)
                     continue
-                balance, ldd, ldu, yc, yu, mc, mu, td, eb, bt = self._get_all_data(
-                    user_id, userid_index)
+                raise FetchStopped(f"国网页面请求失败，已停止本轮抓取: {exc}") from exc
+            try:
+                return account_state(
+                    self._page, expected=expected,
+                    timeout=15000 if attempt == 1 else 30000)
+            except LoginRequired:
+                raise
+            except FetchStopped as exc:
+                last_exc = exc
+                if attempt == 1:
+                    logging.warning("页面户号状态未就绪，重新加载后重试: %s", exc)
+                    try:
+                        self._page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
+        raise last_exc
+
+    def _fetch_accounts(self):
+        updator = SensorUpdator()
+        state = self._open_view(BALANCE_URL)
+        user_ids = state["ids"]
+        active = [uid for uid in user_ids if uid not in self.IGNORE_USER_ID]
+        logging.info("获取到 %d 个户号，需更新 %d 个", len(user_ids), len(active))
+        failures = 0
+        for index, user_id in enumerate(active):
+            try:
+                if index:
+                    self._open_view(BALANCE_URL)
+                switched = select_account(self._page, user_id)
+                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
+                account_state(self._page, expected=user_id)
+                balance, ldd, ldu, yc, yu, mc, mu, td, eb, bt = self._get_all_data(user_id, switched)
+                if all(value is None for value in (ldu, yu, mu)):
+                    raise FetchStopped("没有有效的用电量，保留原缓存")
                 updator.update_one_userid(
                     user_id, balance, ldd, ldu, yc, yu, mc, mu,
                     tou_data=td, enhanced_balance=eb, bill_tou_data=bt)
-                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-            except Exception as e:
-                continue
-        self._browser.close()
-        if getattr(self, '_pw', None):
-            self._pw.stop()
-    def _get_current_userid(self) -> str:
-        """读取当前页面的用户户号（兼容多种页面布局）"""
-        # 方式一：从"用电户号"标签中读取
+            except LoginRequired:
+                raise
+            except Exception as exc:
+                failures += 1
+                logging.error("尾号 %s 抓取失败 (%s): %s", user_id[-4:], type(exc).__name__, exc)
+        if failures:
+            raise FetchStopped(f"{failures} 个户号抓取失败，等待下次任务")
+
+    def _usage_snapshot(self, user_id):
+        page = self._page
+        state = account_state(page)
+        previous = None
         try:
-            label = self._page.query_selector("xpath=" +  "//*[contains(normalize-space(.), '用电户号')]").inner_text() or ""
-            matches = re.findall(r"\b\d{13}\b", label)
-            if matches:
-                return matches[-1]
-        except Exception:
-            pass
-        # 方式二：从页面源码中正则匹配
-        try:
-            page_source = self._page.content() or ""
-            match = re.search(r"用电户号[:：\s]*([0-9]{13})", page_source)
-            if match:
-                return match.group(1)
-        except Exception:
-            pass
-        # 方式三：从下拉框中读取当前选中项
-        try:
-            dropdown = self._page.query_selector(".el-dropdown")
-            text = dropdown.inner_text() or ""
-            matches = re.findall(r"\b\d{13}\b", text)
-            if matches:
-                return matches[-1]
-        except Exception:
-            pass
-        logging.warning("无法读取当前户号")
-        return ""
+            require_owned = False
+            if state["current"] != user_id:
+                # Allow the default account to settle, even if it has no bills.
+                old_components, old_usage = wait_for_usage(page, state["current"])
+                has_valid_usage = bool(
+                    old_usage["daily"]
+                    or old_usage["yearly_usage"] is not None
+                    or old_usage["months"])
+                if has_valid_usage and not vue_state.usage_complete(
+                        old_components, old_usage, state["current"]):
+                    # A late response from the previous account cannot be
+                    # distinguished from the new account without owner IDs.
+                    require_owned = True
+                previous = vue_state.capture_usage(page)
+                select_account(page, user_id)
+            components, usage = wait_for_usage(
+                page, user_id, previous=previous, require_owned=require_owned)
+            if os.getenv("DAILY_FETCH_DAYS", "7") == "30" and not vue_state.has_month_range(components):
+                try:
+                    page.locator("#tab-second").click(timeout=5000)
+                    radio = page.locator("label.el-radio").filter(has_text="近30天")
+                    radio.wait_for(state="visible", timeout=5000)
+                    radio.click(timeout=5000)
+                    components, usage = wait_for_usage(
+                        page, user_id, previous=previous, require_full=True,
+                        require_owned=require_owned)
+                except (PltTimeout, RangeUnavailable) as exc:
+                    logging.warning("近30天选项不可用或查询超时，保留切换前的日数据 (%s)", type(exc).__name__)
+            return components, usage
+        finally:
+            if previous is not None:
+                previous.dispose()
 
-    def _choose_current_userid(self, userid_index):
-        """切换到指定索引的用户户号"""
-        # 关闭确认弹窗（如果有）
-        elements = self._page.query_selector_all(".button_confirm")
-        if elements:
-            try:
-                self._click_button(self._page, "xpath=" + "//*[@id='app']/div/div[2]/div/div/div/div[2]/div[2]/div/button")
-            except Exception:
-                pass
-        time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-
-        # 点击 el-select 的 suffix 箭头打开下拉（不触发 toggle-close）
-        self._click_button(self._page, ".el-select .el-input__suffix")
-        # 等待下拉选项出现
-        try:
-            self._page.wait_for_selector(
-                "xpath=//div[contains(@class,'el-select-dropdown')]//li",
-                state="visible",
-                timeout=5000,
-            )
-        except Exception:
-            pass
-
-        # 获取下拉选项并点击目标
-        options = self._get_visible_user_options()
-        if userid_index >= len(options):
-            logging.error(f"用户索引 {userid_index} 超出范围, 共 {len(options)} 个选项")
-            return
-        options[userid_index].click()
-        logging.info(f"已切换到用户索引 {userid_index}")
-
-    def _get_visible_user_options(self):
-        """获取可见的用户下拉选项（兼容 el-dropdown 和 el-select）。
-
-        注：Element UI 下拉菜单挂载在 <body> 下，选择器需同时覆盖两种组件。
-        """
-        # 等待下拉菜单出现
-        try:
-            self._page.wait_for_selector(
-                "xpath="
-                "//ul[contains(@class,'el-dropdown-menu')]//li"
-                " | //div[contains(@class,'el-select-dropdown')]//li[contains(@class,'el-select-dropdown__item')]",
-                state="attached",
-                timeout=5000,
-            )
-        except Exception:
-            pass
-
-        all_options = self._page.query_selector_all(
-            "xpath="
-            "//ul[contains(@class,'el-dropdown-menu')]//li"
-            " | //div[contains(@class,'el-select-dropdown')]//li[contains(@class,'el-select-dropdown__item')]"
-        )
-        result = []
-        for option in all_options:
-            try:
-                if not option.is_visible():
-                    continue
-                cls = option.get_attribute("class") or ""
-                if "is-disabled" in cls or "disabled" in cls:
-                    continue
-                result.append(option)
-            except Exception:
-                continue
-        if not result:
-            logging.warning(f"未找到可见的用户选项 (共扫描到 {len(all_options)} 个元素)")
-        return result
-
-
-    def _get_all_data(self, user_id, userid_index):
+    def _get_all_data(self, user_id, switched=False):
         logging.info(f"[{user_id}] 正在获取电费余额...")
+        enhanced_balance = vue_state.normalize_balance(vue_state.selected_vue_data(self._page))
+        owner = enhanced_balance.get("user_id")
+        if (switched or owner) and str(owner) != user_id:
+            raise FetchStopped("无法确认余额数据属于目标户号")
         balance = self._get_electric_balance()
         if balance is None:
             logging.error(f"[{user_id}] 获取电费余额失败")
@@ -1099,47 +1121,39 @@ class DataFetcher:
             logging.info(f"[{user_id}] 用户名: {user_name}")
 
         logging.info(f"[{user_id}] 正在切换到用电量页面...")
-        self._page.goto(ELECTRIC_USAGE_URL)
-        time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-        try:
-            self._choose_current_userid(userid_index)
-        except Exception as e:
-            logging.warning(f"[{user_id}] 用电量页面用户切换失败 (非致命): {e}")
-        time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
+        self._open_view(ELECTRIC_USAGE_URL)
+        components, usage_info = self._usage_snapshot(user_id)
+        logging.info(f"[{user_id}] Vue state 提取成功: 年度={usage_info.get('year')}, "
+                     f"月度={len(usage_info['months'])}条, 日数据={len(usage_info['daily'])}条")
 
-        # ── Vue state 优先：一次性提取年度/月度/每日/分时数据 ──
-        usage_info = None
-        enhanced_balance = None
-        try:
-            components = vue_state.selected_vue_data(self._page)
-            enhanced_balance = vue_state.normalize_balance(components)
-            usage_info = vue_state.normalize_usage(components)
-            if usage_info:
-                logging.info(f"[{user_id}] Vue state 提取成功: 年度={usage_info.get('year')}, "
-                             f"月度={len(usage_info.get('months', []))}条, "
-                             f"日数据={len(usage_info.get('daily', []))}条")
-        except Exception as e:
-            logging.warning(f"[{user_id}] Vue state 提取失败: {e}")
+        usage_year = str(usage_info.get("year") or "").strip()
+        if not usage_year:
+            now = datetime.now()
+            usage_year = str(now.year - 1 if now.month == 1 else now.year)
 
         # ── 年度数据 ──
-        if usage_info:
-            yearly_usage = usage_info.get("yearly_usage")
-            yearly_charge = usage_info.get("yearly_charge")
+        yearly_usage = usage_info.get("yearly_usage")
+        yearly_charge = usage_info.get("yearly_charge")
+        if yearly_usage is not None or yearly_charge is not None:
             logging.info(f"[{user_id}] 年度用电量: {yearly_usage} 度, 年度电费: {yearly_charge} 元 (Vue)")
-        else:
+        if yearly_usage is None or yearly_charge is None:
             logging.info(f"[{user_id}] 正在获取年度用电数据 (DOM)...")
-            yearly_usage, yearly_charge = self._get_yearly_data()
-            if yearly_usage is not None:
-                logging.info(f"[{user_id}] 年度用电量: {yearly_usage} 度 (DOM)")
-            if yearly_charge is not None:
-                logging.info(f"[{user_id}] 年度电费: {yearly_charge} 元 (DOM)")
+            dom_usage, dom_charge = self._get_yearly_data()
+            if yearly_usage is None:
+                yearly_usage = dom_usage
+            if yearly_charge is None:
+                yearly_charge = dom_charge
+            if dom_usage is not None:
+                logging.info(f"[{user_id}] 年度用电量: {dom_usage} 度 (DOM)")
+            if dom_charge is not None:
+                logging.info(f"[{user_id}] 年度电费: {dom_charge} 元 (DOM)")
 
         # ── 月度数据 ──
         if usage_info and usage_info.get("months"):
             months_raw = usage_info["months"]
             month = [m.get("month", "") for m in months_raw]
-            month_usage = [str(m.get("total_usage", "")) for m in months_raw]
-            month_charge = [str(m.get("total_charge", "")) for m in months_raw]
+            month_usage = [m.get("total_usage") for m in months_raw]
+            month_charge = [m.get("total_charge") for m in months_raw]
             for i in range(len(month)):
                 logging.info(f"[{user_id}] {month[i]}: 用电 {month_usage[i]} 度, 电费 {month_charge[i]} 元 (Vue)")
         else:
@@ -1175,14 +1189,16 @@ class DataFetcher:
         elif not usage_info:
             logging.info(f"[{user_id}] Vue state 不可用，跳过分时数据")
 
-        # ── 电费账单明细（仅 Vue state，无 DOM 兜底） ──
+        # Only use the bill from the same validated snapshot as the usage.
+        if all(value is None for value in (last_daily_usage, yearly_usage, month_usage)):
+            raise FetchStopped("没有有效的用电量，保留原缓存")
         bill_tou_data = None
         if self.db is not None:
-            try:
-                bill_tou_data = self._get_bill_detail(user_id)
-            except Exception as e:
-                logging.warning(f"[{user_id}] 电费账单分时数据获取失败: {e}")
+            bill = vue_state.normalize_bill_detail(components)
+            if bill["month"] and str(bill["user_id"]) == user_id:
+                bill_tou_data = bill
 
+        account_state(self._page, expected=user_id)
         # ── 数据库存储 ──
         if self.db is not None:
             logging.info(f"[{user_id}] 数据库类型: {self.db_type}, 开始保存数据到数据库")
@@ -1192,13 +1208,14 @@ class DataFetcher:
                 usage_list = [str(d.get("total_usage", "")) for d in usage_info["daily"]]
             else:
                 date_list, usage_list = self._get_daily_usage_data()
+            account_state(self._page, expected=user_id)
             self._save_user_data(
                 user_id, balance, enhanced_balance,
                 last_daily_date, last_daily_usage,
                 date_list, usage_list,
                 month, month_usage, month_charge,
                 yearly_charge, yearly_usage,
-                tou_data, bill_tou_data, user_name,
+                tou_data, bill_tou_data, user_name, usage_year=usage_year,
             )
         else:
             logging.info(f"[{user_id}] 未配置数据库, 跳过数据存储")
@@ -1208,89 +1225,9 @@ class DataFetcher:
             sorted_triples = sorted(zip(month, month_usage, month_charge), key=lambda t: t[0])
             _, month_usage, month_charge = sorted_triples[-1]
         else:
-            month_usage = month[-1] if month else None
-            month_charge = month[-1] if month else None
+            month_usage = month_charge = None
 
         return balance, last_daily_date, last_daily_usage, yearly_charge, yearly_usage, month_charge, month_usage, tou_data, enhanced_balance, bill_tou_data
-
-    def _get_user_ids(self):
-        """获取用户 ID 列表。优先从 el-dropdown 获取（余额页面），
-        失败则从 el-select 获取（用电量页面），最后从页面源码正则匹配。"""
-        try:
-            # 方式一：经典方式 - 从 el-dropdown 下拉框获取
-            time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-            dropdowns = self._page.query_selector_all(".el-dropdown")
-            if dropdowns:
-                self._click_button(self._page, "xpath=" + "//div[@class='el-dropdown']/span")
-                time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                try:
-                    target = self._page.query_selector(".el-dropdown-menu.el-popper li")
-                    # WebDriverWait(driver, 10)# .until(# EC.visibility_of(target))
-                    # WebDriverWait(driver, 10)# .until(
-                    time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                    userid_elements = self._page.query_selector(".el-dropdown-menu.el-popper").query_selector_all( "li")
-                    userid_list = []
-                    for element in userid_elements:
-                        matches = re.findall("[0-9]+", element.inner_text())
-                        if matches:
-                            uid = matches[-1]
-                            userid_list.append(uid)
-                    if userid_list:
-                        logging.info(f"从 el-dropdown 获取到 {len(userid_list)} 个用户: {userid_list}")
-                        return userid_list
-                except Exception as e:
-                    logging.debug(f"el-dropdown 获取失败, 尝试其他方式: {e}")
-
-            # 方式二：从 el-select 下拉框获取（用电量页面）
-            try:
-                select_inputs = self._page.query_selector_all( ".houseNum .el-select .el-input__inner")
-                if not select_inputs:
-                    self._page.goto(ELECTRIC_USAGE_URL)
-                    time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT * 2)
-                    select_inputs = self._page.query_selector_all( ".houseNum .el-select .el-input__inner")
-
-                if select_inputs:
-                    select_inputs[0].click()
-                    time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-
-                    options = self._page.query_selector_all( ".el-select-dropdown__item")
-                    userid_list = []
-                    for opt in options:
-                        text = opt.inner_text().strip()
-                        if re.match(r'^\d{4}$', text):
-                            continue
-                        opt.click()
-                        time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-                        try:
-                            current_id = self._get_current_userid()
-                            if current_id and current_id not in userid_list:
-                                userid_list.append(current_id)
-                                logging.info(f"从 el-select 获取到用户: {current_id} ({text})")
-                        except Exception:
-                            pass
-                        select_inputs = self._page.query_selector_all( ".houseNum .el-select .el-input__inner")
-                        if select_inputs:
-                            select_inputs[0].click()
-                            time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
-
-                    if userid_list:
-                        logging.info(f"从 el-select 获取到 {len(userid_list)} 个用户: {userid_list}")
-                        return userid_list
-            except Exception as e:
-                logging.debug(f"el-select 获取失败: {e}")
-
-            # 方式三：从页面源码正则匹配所有13位户号
-            page_source = self._page.content() or ""
-            all_ids = list(set(re.findall(r'\b(\d{13})\b', page_source)))
-            if all_ids:
-                logging.info(f"从页面源码正则匹配到 {len(all_ids)} 个用户: {all_ids}")
-                return all_ids
-
-            logging.error("所有方式均未能获取用户 ID 列表")
-            return []
-        except Exception as e:
-            logging.error(f"获取用户 ID 列表异常: {e}")
-            return []
 
     def _get_electric_balance(self):
         try:
@@ -1377,7 +1314,7 @@ class DataFetcher:
             self._click_button(self._page, "xpath=" + "//div[@id='tab-first']")
             time.sleep(self.RETRY_WAIT_TIME_OFFSET_UNIT)
             if datetime.now().month == 1:
-                self._click_button(self._page, ".el-select .el-input__suffix")
+                self._click_button(self._page, "#pane-first .el-select .el-input__suffix")
                 time.sleep(1)
                 span = self._page.query_selector(f"xpath=//span[text()='{datetime.now().year - 1}']")
                 if span:
@@ -1523,29 +1460,13 @@ class DataFetcher:
             logging.warning(f"获取展开行分时电量失败: {e}")
         return tou_rows
 
-    def _get_bill_detail(self, user_id):
-        """从用电量页面通过 Vue state 获取月度分时电量"""
-        logging.info(f"[{user_id}] 尝试获取电费账单分时数据...")
-        try:
-            components = vue_state.selected_vue_data(self._page)
-            bill = vue_state.normalize_bill_detail(components)
-            if not bill.get("month"):
-                logging.info(f"[{user_id}] 电费账单分时数据为空（billList 无数据），跳过")
-                return None
-            logging.info(f"[{user_id}] 账单分时数据: {bill['month']}, "
-                         f"谷={bill.get('valley_usage')}, 平={bill.get('flat_usage')}, "
-                         f"峰={bill.get('peak_usage')}, 尖={bill.get('tip_usage')}")
-            return bill
-        except Exception as e:
-            logging.warning(f"[{user_id}] 获取账单分时数据异常: {e}")
-            return None
-
     def _save_user_data(self, user_id, balance, enhanced_balance,
                         last_daily_date, last_daily_usage,
                         date_list, usage_list,
                         month, month_usage, month_charge,
                         yearly_charge, yearly_usage,
-                        tou_data=None, bill_tou_data=None, user_name=""):
+                        tou_data=None, bill_tou_data=None, user_name="",
+                        usage_year=None):
         if not self.db.connect_user_db(user_id):
             logging.error(f"[{user_id}] 数据库连接失败, 数据未写入")
             return
@@ -1592,7 +1513,7 @@ class DataFetcher:
 
             # 写入月度用电量（DOM 方式）
             if month:
-                cur_year = str(datetime.now().year)
+                cur_year = str(usage_year or datetime.now().year)
                 for i in range(len(month)):
                     try:
                         # 将 "1月1日-1月31日" 格式转为 "2026-01"
@@ -1636,8 +1557,8 @@ class DataFetcher:
                 except Exception as e:
                     logging.warning(f"[{user_id}] 账单分时月度写入失败: {e}")
 
-            # 写入年度用电量
-            year = str(datetime.now().year)
+            # 写入合并后的年度用电量（Vue 优先，DOM 补齐）
+            year = str(usage_year or (tou_data or {}).get("year") or datetime.now().year)
             if yearly_usage is not None or yearly_charge is not None:
                 try:
                     year_data = {"year": year, "user_name": user_name}
@@ -1649,19 +1570,6 @@ class DataFetcher:
                     logging.info(f"[{user_id}] 年度用电量已写入: {year}")
                 except Exception as e:
                     logging.warning(f"[{user_id}] 年度用电量写入失败: {e}")
-
-            # 从 Vue state 获取分时年度汇总
-            if tou_data and tou_data.get("year"):
-                try:
-                    self.db.insert_yearly_data({
-                        "year": tou_data["year"],
-                        "total_usage": tou_data.get("yearly_usage"),
-                        "total_charge": tou_data.get("yearly_charge"),
-                        "user_name": user_name,
-                    })
-                    logging.info(f"[{user_id}] Vue state 年度数据已写入: {tou_data['year']}")
-                except Exception as e:
-                    logging.warning(f"[{user_id}] Vue state 年度写入失败: {e}")
 
             # 数据清理
             self.db.cleanup_old_data()
