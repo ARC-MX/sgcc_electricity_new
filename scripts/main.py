@@ -13,6 +13,7 @@ from sensor_updator import SensorUpdator
 from datetime import datetime,timedelta
 from const import *
 from data_fetcher import DataFetcher
+from page_guard import FetchStopped
 
 def main():
     global RETRY_TIMES_LIMIT
@@ -37,9 +38,7 @@ def main():
 
     try:
         PHONE_NUMBER = os.getenv("PHONE_NUMBER")
-        logging.info(f"读取环境变量 PHONE_NUMBER : {PHONE_NUMBER}")
         PASSWORD = os.getenv("PASSWORD")
-        HASS_URL = os.getenv("HASS_URL")
         JOB_START_TIME = os.getenv("JOB_START_TIME","07:00" ).strip('"').strip("'")
         LOG_LEVEL = os.getenv("LOG_LEVEL","INFO")
         VERSION = os.getenv("VERSION")
@@ -64,7 +63,7 @@ def main():
     # 生成随机延迟时间（-10分钟到+10分钟）
     random_delay_minutes = random.randint(-10, 10)
     parsed_time = datetime.strptime(JOB_START_TIME, "%H:%M") + timedelta(minutes=random_delay_minutes)
-    logging.info(f"当前登录用户名为 {PHONE_NUMBER}，Home Assistant 地址为 {HASS_URL}，程序将每天在 {parsed_time.strftime('%H:%M')} 执行。")
+    logging.info(f"程序将每天在 {parsed_time.strftime('%H:%M')} 执行。")
 
     # 添加随机延迟
     next_run_time = parsed_time + timedelta(hours=12)
@@ -75,7 +74,8 @@ def main():
 
     # 重发缓存到 HA 的间隔（分钟），默认 60 分钟，用于防止 HA 重启后数据丢失
     CACHE_REPUBLISH_INTERVAL = int(os.getenv("CACHE_REPUBLISH_INTERVAL", "60"))
-    schedule.every(CACHE_REPUBLISH_INTERVAL).minutes.do(republish_or_fetch, updator, fetcher)
+    # Cache expiry or an HA error must never trigger repeated login attempts.
+    schedule.every(CACHE_REPUBLISH_INTERVAL).minutes.do(updator.republish)
 
     # 启动时先尝试从缓存恢复
     # 如果缓存恢复成功，则跳过本次启动时的实时抓取，避免频繁重启导致账号被封
@@ -90,16 +90,13 @@ def main():
         time.sleep(1)
 
 
-def republish_or_fetch(updator: SensorUpdator, fetcher: DataFetcher):
-    if not updator.republish():
-        logging.info("缓存数据已过期或不存在，正在从国家电网获取数据...")
-        run_task(fetcher)
-
-
 def run_task(data_fetcher: DataFetcher):
     for retry_times in range(1, RETRY_TIMES_LIMIT + 1):
         try:
             data_fetcher.fetch()
+            return
+        except FetchStopped as exc:
+            logging.warning("%s", exc)
             return
         except RuntimeError as e:
             # LLM 配置错误等不可恢复错误，立即退出
