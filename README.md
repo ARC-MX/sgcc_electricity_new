@@ -198,10 +198,14 @@ RETRY_WAIT_TIME_OFFSET_UNIT=15
 # 国网原本可以记录 30 天,现在不开通智能缴费只能查询 7 天造成错误
 DATA_RETENTION_DAYS=7
 
-## PUSH_TYPE 余额不足提醒方式 PUSHPLUS / URLPUSH ，默认为None不通知
+## PUSH_TYPE 余额不足提醒方式 PUSHPLUS / URLPUSH / WXPUSHER，默认为 None 不通知
 PUSH_TYPE=None
-# 余额提现阈值，通知类型PUSHPLUS / URLPUSH 都生效
+# 余额提醒阈值（元），仅余额严格低于该值时提醒
 BALANCE=5.0
+# WxPusher 个人推送令牌，只填一个 SPT_ 开头的令牌。默认不发送户号和金额。
+WXPUSHER_SPT=
+# 设为 true 会向 WxPusher 发送具体余额
+WXPUSHER_INCLUDE_BALANCE=false
 # pushplus token 如果有多个就用","分隔，","之间不要有空格，单个就不要有","
 PUSHPLUS_TOKEN=xxxxxxx,xxxxxxx,xxxxxxx
 
@@ -251,6 +255,12 @@ LLM_MODEL="Qwen/Qwen3.5-35B-A3B"
 # 为每个户号指定友好名称，格式：户号:名称,户号:名称
 # USER_NAMES="1234567890:家庭用电,0987654321:公司用电"
 ```
+
+   **可选的 WxPusher 电费提醒**
+
+   适用于通过 Docker 环境变量配置的用户。先核对传感器的值确实是账户余额，后付费账户尤其要注意区分应交金额。打开 WxPusher 客户端，在「我的 → SPT」复制个人推送令牌。将 `PUSH_TYPE` 改为 `WXPUSHER`，在本机 `.env` 中填写 `WXPUSHER_SPT`。不要把令牌放进截图或提交到仓库。
+
+   例如设置 `BALANCE=5.0` 后，每次新查询中余额低于 5 元的户号各触发一条通知，等于 5 元时不提醒。缓存重发不会触发提醒。默认只提示余额不足，请回到 Home Assistant 核对具体户号。开启 `WXPUSHER_INCLUDE_BALANCE=true` 会将余额一并发给 WxPusher，户号始终不发送。日志中的「已受理」仅表示服务端接受了请求。
 
 4. 运行
 
@@ -541,6 +551,8 @@ cards:
 ```
 
 ## 5）电量通知
+
+  Docker 用户还可在本机 `.env` 选择 `PUSH_TYPE=WXPUSHER`，按上方环境变量示例配置个人推送。
 
   更新电费余额不足提醒，在.env里设置提醒余额。目前我是用[pushplus](https://www.pushplus.plus/)的方案，注册pushplus然后，获取token，通知给谁就让谁注册并将token填到.env中
   token获取方法参考[https://cloud.tencent.com/developer/article/2139538](https://cloud.tencent.com/developer/article/2139538)

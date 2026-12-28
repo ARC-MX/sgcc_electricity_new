@@ -24,6 +24,9 @@ class SensorUpdator:
         elif push_type == "urlpush":
             from notify import UrlPushNotify
             self.balance_notify = UrlPushNotify()
+        elif push_type == "wxpusher":
+            from notify import WxPusherNotify
+            self.balance_notify = WxPusherNotify()
         else:
             self.balance_notify = None
 
