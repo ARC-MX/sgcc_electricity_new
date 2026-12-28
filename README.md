@@ -153,15 +153,112 @@ PASSWORD="国网密码"
 LLM_API_KEY="模型 API Key"
 ```
 
-其他可选配置见 [example.env](example.env)。
+```bash
+### 以下项都需要修改
+## 国网登录信息
+# 修改为自己的登录账号
+PHONE_NUMBER="xxx" 
+# 修改为自己的登录密码
+PASSWORD="xxxx" 
+# 排除指定用户ID，如果出现一些不想检测的ID或者有些充电、发电帐号、可以使用这个环境变量，如果有多个就用","分隔，","之间不要有空格
+IGNORE_USER_ID=xxxxxxx,xxxxxxx,xxxxxxx
 
-| 参数 | 说明 |
-| --- | --- |
-| `IGNORE_USER_ID` | 不需要更新的完整户号，用英文逗号分隔。抓取和缓存重发都会跳过这些户号。 |
-| `DAILY_FETCH_DAYS` | 默认取近 7 天。官网提供「近30天」时可设置为 `30`。若无法确认查询范围，日志会提示并保留切换前的数据。 |
-| `JOB_START_TIME` | 默认 `07:00`。启动时随机前后调整最多 10 分钟，每天执行两次，间隔 12 小时。 |
-| `CACHE_REPUBLISH_INTERVAL` | 默认每 60 分钟向 HA 重发当天缓存。缓存过期时等待定时抓取，不会因重发失败而反复登录。 |
-| `DATA_RETENTION_DAYS` | 数据库中每日明细的保留天数，与页面查询范围独立。 |
+# DB_TYPE 数据储存类型 SQLITE / MYSQL w，默认未NONE 不进行数据储存
+DB_TYPE=NONE
+
+# sqlite 数据库名，默认为homeassistant
+DB_NAME="homeassistant.db"
+# COLLECTION_NAME默认为electricity_daily_usage_{国网用户id}，不支持修改。
+
+# mysql 的数据库配置
+MYSQL_HOST="mysql.lan"
+MYSQL_USER="user"
+MYSQL_PASSWORD="password"
+MYSQL_DATABASE="sgcc"
+MYSQL_PORT=3306
+
+## homeassistant配置
+# 改为你的localhost为你的homeassistant地址
+HASS_URL="http://localhost:8123/" 
+# homeassistant的长期令牌
+HASS_TOKEN="eyxxxxx"
+
+## selenium运行参数
+# 任务开始时间，24小时制，例如"07:00”则为每天早上7点执行，第一次启动程序如果时间晚于早上7点则会立即执行一次，每隔12小时执行一次。
+JOB_START_TIME="07:00"
+# 每次操作等待时间，推荐设定范围为[2,30]，该值表示每次点击网页后所要等待数据加载的时间，如果出现“no such element”诸如此类的错误可适当调大该值，如果硬件性能较好可以适当调小该值
+RETRY_WAIT_TIME_OFFSET_UNIT=15
+
+
+## 记录的天数, 仅支持填写 7 或 30
+# 国网原本可以记录 30 天,现在不开通智能缴费只能查询 7 天造成错误
+DATA_RETENTION_DAYS=7
+
+## PUSH_TYPE 余额不足提醒方式 PUSHPLUS / URLPUSH / WXPUSHER，默认为 None 不通知
+PUSH_TYPE=None
+# 余额提醒阈值（元），仅余额严格低于该值时提醒
+BALANCE=5.0
+# WxPusher 个人推送令牌，只填一个 SPT_ 开头的令牌。默认不发送户号和金额。
+WXPUSHER_SPT=
+# 设为 true 会向 WxPusher 发送具体余额
+WXPUSHER_INCLUDE_BALANCE=false
+# pushplus token 如果有多个就用","分隔，","之间不要有空格，单个就不要有","
+PUSHPLUS_TOKEN=xxxxxxx,xxxxxxx,xxxxxxx
+
+# url_push 地址 通知body {"user_id": user_id, "balance": balance}
+PUSH_URL="http://push.lan/notify"
+
+# 密码登录失败（登录次数过多等）的备选方案
+LOGIN_FALLBACK='qrcode'
+# 二维码的提交地址
+PUSH_QRCODE_URL="http://push.lan/qrcode"
+
+# 二维码扫描后的最多等待时间 = QR_CODE_LOGIN_WAIT_COUNT x QR_CODE_LOGIN_WAIT_TIME_INTERVAL_UNIT
+# 测试发现二维码默认有效期限为60s
+#二维码登录等待次数
+QR_CODE_LOGIN_WAIT_COUNT=30
+#二维码登录等待间隔
+QR_CODE_LOGIN_WAIT_TIME_INTERVAL_UNIT=10
+
+## 浏览器反检测参数（可选，默认值即可正常工作）
+# 浏览器语言
+# BROWSER_LANGUAGE=zh-HK,zh,en-US,en
+# 浏览器窗口尺寸
+# BROWSER_WINDOW_SIZE=1158,848
+# 设备像素比
+# BROWSER_DEVICE_SCALE_FACTOR=2
+# 自定义 User-Agent（留空使用 Chrome 默认）
+# BROWSER_USER_AGENT=
+
+## ONNX Runtime 线程数限制（可选）
+# 在 Docker 中限制了 CPU 数量时，设置此项可消除线程亲和度错误
+# 建议设置为 Docker 分配的 CPU 核心数
+# OP_NUM_THREADS=2
+
+## 大模型验证码识别配置（必填）
+# 默认硅基流动 Qwen 多模态模型（DeepSeek 等纯文本模型不支持图片识别）
+LLM_API_KEY="your-api-key-here"
+LLM_BASE_URL="https://api.siliconflow.cn/v1"
+LLM_MODEL="Qwen/Qwen3.5-35B-A3B"
+
+## 调试模式（可选）
+# 设置为 true 启用调试模式（仅限本机运行，Docker 中无效）：
+#   浏览器窗口可见 — 可观察完整自动化操作过程
+#   短信验证码登录 — 通过弹窗输入短信码，验证码由 LLM 自动解算
+# DEBUG_MODE=false
+
+## 用户名映射（可选）
+# 为每个户号指定友好名称，格式：户号:名称,户号:名称
+# USER_NAMES="1234567890:家庭用电,0987654321:公司用电"
+```
+
+   **可选的 WxPusher 电费提醒**
+
+   适用于通过 Docker 环境变量配置的用户。先核对传感器的值确实是账户余额，后付费账户尤其要注意区分应交金额。打开 WxPusher 客户端，在「我的 → SPT」复制个人推送令牌。将 `PUSH_TYPE` 改为 `WXPUSHER`，在本机 `.env` 中填写 `WXPUSHER_SPT`。不要把令牌放进截图或提交到仓库。
+
+   例如设置 `BALANCE=5.0` 后，每次新查询中余额低于 5 元的户号各触发一条通知，等于 5 元时不提醒。缓存重发不会触发提醒。默认只提示余额不足，请回到 Home Assistant 核对具体户号。开启 `WXPUSHER_INCLUDE_BALANCE=true` 会将余额一并发给 WxPusher，户号始终不发送。日志中的「已受理」仅表示服务端接受了请求。
+
+4. 运行
 
 ### 启动服务
 
@@ -424,6 +521,8 @@ cards:
 ```
 
 ## 5）电量通知
+
+  Docker 用户还可在本机 `.env` 选择 `PUSH_TYPE=WXPUSHER`，按上方环境变量示例配置个人推送。
 
   更新电费余额不足提醒，在.env里设置提醒余额。目前我是用[pushplus](https://www.pushplus.plus/)的方案，注册pushplus然后，获取token，通知给谁就让谁注册并将token填到.env中
   token获取方法参考[https://cloud.tencent.com/developer/article/2139538](https://cloud.tencent.com/developer/article/2139538)
